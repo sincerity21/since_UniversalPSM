@@ -1,0 +1,22 @@
+# Build & staged binary output
+build/
+dist/
+*.dll
+*.exe
+*.obj
+*.res
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.zip
+
+# Runtime log output
+UniversalPSM.log
+*.log
+
+# Editor / OS
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db

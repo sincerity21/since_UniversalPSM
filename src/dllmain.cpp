@@ -1,0 +1,486 @@
+// UniversalPSM v1.0.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
+//
+// Configurable, universal runtime Post-Stall Maneuver (PSM) override covering all base, DLC,
+// VR, and add-on aircraft without editing .pak / PlayerPlaneConfig DataTables.
+//
+// Hook (1 total, zero overlap with TrueOrdnance / UnifiedTargetMnK / AutoSpw / CustomSPW):
+//   1. APlayerPlane::GetFlightParam (0x0081A140, 16 B RIP-independent, secondary vtable +0x08)
+//        Calls the original function first so AC7's own FCrc::MemCrc32 check (0x0081A187) runs
+//        unchanged against the unmodified FPlayerPlaneConfig row, then adjusts only the output
+//        FlightParam fields (+0x270 DriftPostStallManeuverability, +0x238 SpeedEnd in m/s) for
+//        the local player plane during standalone singleplayer sessions.
+//        Automatically stands down to stock in online multiplayer (UWorld::NetDriver != nullptr).
+//
+// Static CRT (/MT), imports ONLY KERNEL32.dll, ABI-neutral luaopen_UniversalPSM.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <share.h>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "ac7_offsets.h"
+#include "config.h"
+#include "trampoline.h"
+
+namespace {
+
+constexpr const char* kVersion = "1.0.0";
+constexpr const char* kAuthor  = "sincerity2103";
+
+using FnGetFlightParam     = ac7::u8(__fastcall*)(void* paramSubobj, void* outFlightParam);
+using FnIsPlayerControlled = ac7::u8(__fastcall*)(void* playerPlane);
+using FnViewportGetWorld   = void*(__fastcall*)(void* viewport);
+
+inline ac7::u32 FloatToBits(float f) {
+    ac7::u32 bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+inline float BitsToFloat(ac7::u32 bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+struct State {
+    CRITICAL_SECTION cs;
+    bool             csReady     = false;
+    HMODULE          selfModule  = nullptr;
+    ac7::u8*         gameBase    = nullptr;
+    std::wstring     modDir;
+    std::wstring     iniPath;
+    std::wstring     logPath;
+    FILE*            logFile     = nullptr;
+
+    bool             initialized = false;
+    bool             active      = false;
+    int              hooksCount  = 0;
+
+    upsm::Config     cfg;
+    // Atomic snapshot for lock-free per-tick reads inside Hook_GetFlightParam.
+    std::atomic<ac7::u32> atomicMode{ 0u };
+    std::atomic<ac7::u32> atomicMaxSpeedBits{ 0u };
+    std::atomic<ac7::u32> atomicVerbose{ 1u };
+    std::atomic<ac7::u32> atomicGen{ 1u };
+
+    hook::TrampolinePool pool;
+    hook::Detour         detGetFlightParam;
+
+    // One-shot transition tracker (guarded by cs, updated only on change).
+    const void* lastPlane       = nullptr;
+    ac7::i32    lastPlaneId     = -1;
+    ac7::u32    lastGen         = 0;
+    ac7::u32    lastOrigAbility = 0xFFFFFFFFu;
+    ac7::u32    lastNewAbility  = 0xFFFFFFFFu;
+    ac7::i32    lastOrigKmh     = -1;
+    ac7::i32    lastNewKmh      = -1;
+    bool        lastMpStandby   = false;
+    bool        hasObserved     = false;
+};
+
+State g_State;
+
+struct CsLock {
+    explicit CsLock(CRITICAL_SECTION& c) : cs(c) { ::EnterCriticalSection(&cs); }
+    ~CsLock() { ::LeaveCriticalSection(&cs); }
+    CsLock(const CsLock&) = delete;
+    CsLock& operator=(const CsLock&) = delete;
+    CRITICAL_SECTION& cs;
+};
+
+void PublishAtomicConfigLocked() {
+    g_State.atomicMode.store(static_cast<ac7::u32>(g_State.cfg.mode), std::memory_order_relaxed);
+    g_State.atomicMaxSpeedBits.store(FloatToBits(g_State.cfg.maxSpeedKmh), std::memory_order_relaxed);
+    g_State.atomicVerbose.store(g_State.cfg.verboseLogging ? 1u : 0u, std::memory_order_relaxed);
+    g_State.atomicGen.fetch_add(1u, std::memory_order_release);
+}
+
+void InitPaths(HMODULE mod) {
+    wchar_t buf[MAX_PATH * 4] = {};
+    const DWORD len = ::GetModuleFileNameW(mod, buf, static_cast<DWORD>(_countof(buf)));
+    const std::wstring full(buf, len);
+    const std::size_t slash = full.find_last_of(L"\\/");
+    g_State.modDir  = (slash != std::wstring::npos) ? full.substr(0, slash) : L".";
+    g_State.iniPath = g_State.modDir + L"\\UniversalPSM.ini";
+    g_State.logPath = g_State.modDir + L"\\UniversalPSM.log";
+}
+
+void OpenLog() {
+    if (g_State.logFile) {
+        std::fclose(g_State.logFile);
+        g_State.logFile = nullptr;
+    }
+    // Shared read access (_SH_DENYWR) so UniversalPSM.log can be tailed live while AC7 runs.
+    g_State.logFile = ::_wfsopen(g_State.logPath.c_str(), L"w", _SH_DENYWR);
+}
+
+void CloseLog() {
+    if (g_State.logFile) {
+        std::fflush(g_State.logFile);
+        std::fclose(g_State.logFile);
+        g_State.logFile = nullptr;
+    }
+}
+
+void LogInfo(const char* fmt, ...) {
+    if (!g_State.logFile) {
+        return;
+    }
+    SYSTEMTIME st = {};
+    ::GetLocalTime(&st);
+    char msg[1024] = {};
+    std::va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+    std::fprintf(g_State.logFile, "[%02u:%02u:%02u.%03u] %s\n",
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+    std::fflush(g_State.logFile);
+}
+
+bool LoadConfigFromDiskLocked(bool* outInvalidMode) {
+    if (outInvalidMode) {
+        *outInvalidMode = false;
+    }
+    std::ifstream ifs(g_State.iniPath.c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.is_open()) {
+        g_State.cfg = upsm::Config();
+        PublishAtomicConfigLocked();
+        LogInfo("UniversalPSM.ini not found; using built-in defaults (Mode=default, MaxSpeedKmh=0).");
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    g_State.cfg = upsm::ParseIniText(oss.str(), outInvalidMode);
+    PublishAtomicConfigLocked();
+    return true;
+}
+
+void LogConfigSummaryLocked(const char* prefix) {
+    if (g_State.cfg.maxSpeedKmh > 0.0f) {
+        LogInfo("%s: Mode=%s MaxSpeedKmh=%.1f Verbose=%d (online MP auto-standby=on)",
+            prefix,
+            upsm::ModeToString(g_State.cfg.mode),
+            static_cast<double>(g_State.cfg.maxSpeedKmh),
+            g_State.cfg.verboseLogging ? 1 : 0);
+    } else {
+        LogInfo("%s: Mode=%s MaxSpeedKmh=0 (stock / 500 km/h fallback) Verbose=%d (online MP auto-standby=on)",
+            prefix,
+            upsm::ModeToString(g_State.cfg.mode),
+            g_State.cfg.verboseLogging ? 1 : 0);
+    }
+}
+
+// Returns true when UWorld has an active UNetDriver* (online multiplayer client or listen server).
+bool IsOnlineMultiplayerWorld(const ac7::u8* gameBase) {
+    if (!gameBase) {
+        return false;
+    }
+    const auto* engine = *reinterpret_cast<const ac7::u8* const*>(gameBase + ac7::rva::g_Engine);
+    if (!engine) {
+        return false;
+    }
+    auto* viewport = *reinterpret_cast<void* const*>(engine + ac7::kEngine_GameViewport);
+    if (!viewport) {
+        return false;
+    }
+    void** vtbl = *reinterpret_cast<void***>(viewport);
+    if (!vtbl) {
+        return false;
+    }
+    const auto fnGetWorld = reinterpret_cast<FnViewportGetWorld>(vtbl[ac7::kViewport_VtblGetWorld / sizeof(void*)]);
+    if (!fnGetWorld) {
+        return false;
+    }
+    const auto* world = static_cast<const ac7::u8*>(fnGetWorld(viewport));
+    if (!world) {
+        return false;
+    }
+    const void* netDriver = *reinterpret_cast<void* const*>(world + ac7::kWorld_NetDriver);
+    return netDriver != nullptr;
+}
+
+inline ac7::i32 MsToRoundedKmh(float ms) {
+    if (!std::isfinite(ms) || ms <= 0.0f) {
+        return 0;
+    }
+    return static_cast<ac7::i32>(std::floor(ms * 3.6f + 0.5f));
+}
+
+// Hook #1: APlayerPlane::IPlayerPlaneParamProvider::GetFlightParam (0x0081A140)
+ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) {
+    const auto orig = g_State.detGetFlightParam.Original<FnGetFlightParam>();
+    const ac7::u8 ok = orig(paramSubobj, outFlightParam);
+    if (ok == 0 || !paramSubobj || !outFlightParam) {
+        return ok;
+    }
+
+    auto* plane = static_cast<ac7::u8*>(paramSubobj) - ac7::kPlane_ParamSubobjOffset;
+    const auto* objHdr = reinterpret_cast<const ac7::UObjectHeader*>(plane);
+    if (!ac7::IsValidUObject(objHdr)) {
+        return ok;
+    }
+    const auto fnIsPlayer = reinterpret_cast<FnIsPlayerControlled>(
+        objHdr->VTable[ac7::kPlane_VtblIsPlayerCtrl / sizeof(void*)]);
+    if (!fnIsPlayer || fnIsPlayer(plane) == 0) {
+        return ok;
+    }
+
+    auto* out = static_cast<ac7::u8*>(outFlightParam);
+    auto* pAbility = reinterpret_cast<ac7::u32*>(out + ac7::kFlightParam_PsmAbility);
+    auto* pSpeedMs = reinterpret_cast<ac7::f32*>(out + ac7::kFlightParam_PsmSpeedEndMs);
+
+    const ac7::u32 origAbility = *pAbility;
+    const float    origSpeedMs = *pSpeedMs;
+
+    const ac7::u32 gen = g_State.atomicGen.load(std::memory_order_acquire);
+    upsm::Config snap;
+    snap.mode           = static_cast<upsm::PsmMode>(g_State.atomicMode.load(std::memory_order_relaxed));
+    snap.maxSpeedKmh    = BitsToFloat(g_State.atomicMaxSpeedBits.load(std::memory_order_relaxed));
+    snap.verboseLogging = (g_State.atomicVerbose.load(std::memory_order_relaxed) != 0u);
+
+    const bool mpStandby = IsOnlineMultiplayerWorld(g_State.gameBase);
+    upsm::PsmOutput res{ origAbility, origSpeedMs, false };
+    if (!mpStandby) {
+        res = upsm::ComputePsmOutput(snap, origAbility, origSpeedMs);
+        if (res.changed) {
+            *pAbility = res.ability;
+            *pSpeedMs = res.speedEndMs;
+        }
+    }
+
+    const ac7::i32 origKmh = MsToRoundedKmh(origSpeedMs);
+    const ac7::i32 newKmh  = MsToRoundedKmh(res.speedEndMs);
+
+    // Fast path: skip lock & logging once this plane/config state has already been recorded.
+    if (g_State.hasObserved
+        && g_State.lastPlane == plane
+        && g_State.lastGen == gen
+        && g_State.lastOrigAbility == origAbility
+        && g_State.lastNewAbility == res.ability
+        && g_State.lastOrigKmh == origKmh
+        && g_State.lastNewKmh == newKmh
+        && g_State.lastMpStandby == mpStandby)
+    {
+        return ok;
+    }
+
+    const ac7::i32 planeId = *reinterpret_cast<const ac7::i32*>(plane + ac7::kPlane_PlaneTypeID);
+    CsLock lock(g_State.cs);
+    g_State.lastPlane       = plane;
+    g_State.lastPlaneId     = planeId;
+    g_State.lastGen         = gen;
+    g_State.lastOrigAbility = origAbility;
+    g_State.lastNewAbility  = res.ability;
+    g_State.lastOrigKmh     = origKmh;
+    g_State.lastNewKmh      = newKmh;
+    g_State.lastMpStandby   = mpStandby;
+    g_State.hasObserved     = true;
+
+    if (mpStandby) {
+        LogInfo("Online multiplayer detected (NetDriver active); standing down to stock PSM on planeID=%d (%s, %d km/h).",
+            planeId, upsm::AbilityToString(origAbility), origKmh);
+    } else if (res.changed) {
+        LogInfo("PSM override on planeID=%d (mode=%s): stock=%s (%d km/h) -> active=%s (%d km/h).",
+            planeId,
+            upsm::ModeToString(snap.mode),
+            upsm::AbilityToString(origAbility), origKmh,
+            upsm::AbilityToString(res.ability), newKmh);
+    } else if (snap.verboseLogging) {
+        LogInfo("PSM pass-through on planeID=%d (mode=%s): %s (%d km/h).",
+            planeId,
+            upsm::ModeToString(snap.mode),
+            upsm::AbilityToString(origAbility), origKmh);
+    }
+    return ok;
+}
+
+} // namespace
+
+extern "C" {
+
+int __stdcall UniversalPSM_Init() {
+    CsLock lock(g_State.cs);
+    if (g_State.initialized) {
+        return g_State.active ? 1 : 0;
+    }
+    g_State.initialized = true;
+
+    InitPaths(g_State.selfModule);
+    OpenLog();
+    LogInfo("=== UniversalPSM v%s by %s initializing ===", kVersion, kAuthor);
+
+    bool invalidMode = false;
+    if (LoadConfigFromDiskLocked(&invalidMode)) {
+        LogInfo("Loaded UniversalPSM.ini.");
+    }
+    if (invalidMode) {
+        LogInfo("WARN: Unrecognized Mode in UniversalPSM.ini; kept Mode=%s (valid: default, disable, cobra, kulbit, cap_cobra).",
+            upsm::ModeToString(g_State.cfg.mode));
+    }
+    LogConfigSummaryLocked("Config");
+
+    HMODULE exeMod = ::GetModuleHandleW(nullptr);
+    if (!exeMod) {
+        LogInfo("ERROR: GetModuleHandleW(nullptr) returned null.");
+        return 0;
+    }
+    auto* base = reinterpret_cast<ac7::u8*>(exeMod);
+    ac7::u32 stamp = 0;
+    ac7::u32 imgSize = 0;
+    if (!ac7::CheckPeIdentity(base, ac7::kExpectedSizeOfImage, &stamp, &imgSize)) {
+        LogInfo("SKIP: Host executable does not match Steam Ace7Game.exe 2022-11-02 (stamp=0x%08X size=0x%08X); 0 hooks installed.",
+            stamp, imgSize);
+        return 0;
+    }
+    g_State.gameBase = base;
+    LogInfo("Verified Ace7Game.exe @ %p (TimeDateStamp=0x%08X, GUID matched).", base, stamp);
+
+    if (!g_State.pool.Init(2)) {
+        LogInfo("ERROR: VirtualAlloc failed for trampoline pool.");
+        return 0;
+    }
+
+    // Strict two-phase W^X: Prepare (RW) -> LockReadExec (RX) -> Commit target patch.
+    if (!g_State.detGetFlightParam.Prepare(
+            g_State.pool,
+            base + ac7::rva::APlayerPlane_GetFlightParam,
+            reinterpret_cast<void*>(&Hook_GetFlightParam),
+            ac7::kPrologue_GetFlightParam,
+            sizeof(ac7::kPrologue_GetFlightParam)))
+    {
+        LogInfo("ERROR: Prologue mismatch at APlayerPlane_GetFlightParam (0x%08X); aborting.",
+            ac7::rva::APlayerPlane_GetFlightParam);
+        g_State.pool.Destroy();
+        return 0;
+    }
+
+    if (!g_State.pool.LockReadExec()) {
+        LogInfo("ERROR: VirtualProtect(PAGE_EXECUTE_READ) failed on trampoline pool; aborting.");
+        g_State.detGetFlightParam.DiscardPrepared();
+        g_State.pool.Destroy();
+        return 0;
+    }
+
+    if (!g_State.detGetFlightParam.Commit()) {
+        LogInfo("ERROR: Failed patching APlayerPlane_GetFlightParam (0x%08X); aborting.",
+            ac7::rva::APlayerPlane_GetFlightParam);
+        g_State.detGetFlightParam.DiscardPrepared();
+        g_State.pool.Destroy();
+        return 0;
+    }
+
+    g_State.hooksCount = 1;
+    g_State.active = true;
+    LogInfo("Installed 1 hook: APlayerPlane_GetFlightParam (0x%08X).", ac7::rva::APlayerPlane_GetFlightParam);
+    LogInfo("=== UniversalPSM v%s active (mode=%s) ===", kVersion, upsm::ModeToString(g_State.cfg.mode));
+    return 1;
+}
+
+void __stdcall UniversalPSM_Shutdown() {
+    if (!g_State.csReady) {
+        return;
+    }
+    CsLock lock(g_State.cs);
+    if (g_State.active) {
+        LogInfo("Shutting down UniversalPSM (removing %d hook)...", g_State.hooksCount);
+        g_State.detGetFlightParam.Uninstall();
+        g_State.pool.Destroy();
+        g_State.hooksCount = 0;
+        g_State.active = false;
+        g_State.hasObserved = false;
+        g_State.lastPlane = nullptr;
+    }
+    g_State.initialized = false;
+    CloseLog();
+}
+
+int __stdcall UniversalPSM_Reload() {
+    if (!g_State.csReady) {
+        return 0;
+    }
+    CsLock lock(g_State.cs);
+    if (!g_State.initialized) {
+        return 0;
+    }
+    LogInfo("Reloading UniversalPSM.ini...");
+    bool invalidMode = false;
+    LoadConfigFromDiskLocked(&invalidMode);
+    if (invalidMode) {
+        LogInfo("WARN: Unrecognized Mode in UniversalPSM.ini; kept Mode=%s (valid: default, disable, cobra, kulbit, cap_cobra).",
+            upsm::ModeToString(g_State.cfg.mode));
+    }
+    LogConfigSummaryLocked("Config");
+    return g_State.active ? 1 : 0;
+}
+
+int __stdcall UniversalPSM_GetStatus() {
+    if (!g_State.csReady) {
+        return 0;
+    }
+    CsLock lock(g_State.cs);
+    if (g_State.hasObserved) {
+        LogInfo("Status: active=%d hooks=%d mpStandby=%d lastPlaneID=%d stock=%s (%d km/h) activePsm=%s (%d km/h)",
+            g_State.active ? 1 : 0,
+            g_State.hooksCount,
+            g_State.lastMpStandby ? 1 : 0,
+            g_State.lastPlaneId,
+            upsm::AbilityToString(g_State.lastOrigAbility), g_State.lastOrigKmh,
+            upsm::AbilityToString(g_State.lastNewAbility), g_State.lastNewKmh);
+    } else {
+        LogInfo("Status: active=%d hooks=%d (no player flight tick observed yet)",
+            g_State.active ? 1 : 0,
+            g_State.hooksCount);
+    }
+    LogConfigSummaryLocked("Config");
+    return g_State.active ? g_State.hooksCount : 0;
+}
+
+// ABI-neutral Lua 5.x entry points (return 0 stack results without touching lua_State*).
+int __cdecl luaopen_UniversalPSM(void* /*luaState*/) {
+    UniversalPSM_Init();
+    return 0;
+}
+
+int __cdecl lua_UniversalPSM_Reload(void* /*luaState*/) {
+    UniversalPSM_Reload();
+    return 0;
+}
+
+int __cdecl lua_UniversalPSM_Status(void* /*luaState*/) {
+    UniversalPSM_GetStatus();
+    return 0;
+}
+
+} // extern "C"
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        ::DisableThreadLibraryCalls(hinstDLL);
+        g_State.selfModule = hinstDLL;
+        ::InitializeCriticalSection(&g_State.cs);
+        g_State.csReady = true;
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        if (lpvReserved == nullptr) {
+            UniversalPSM_Shutdown();
+            if (g_State.csReady) {
+                ::DeleteCriticalSection(&g_State.cs);
+                g_State.csReady = false;
+            }
+        } else {
+            CloseLog();
+        }
+    }
+    return TRUE;
+}

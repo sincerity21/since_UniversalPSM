@@ -1,0 +1,8 @@
+EXPORTS
+    UniversalPSM_Init
+    UniversalPSM_Shutdown
+    UniversalPSM_Reload
+    UniversalPSM_GetStatus
+    luaopen_UniversalPSM
+    lua_UniversalPSM_Reload
+    lua_UniversalPSM_Status
