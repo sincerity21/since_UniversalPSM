@@ -56,40 +56,68 @@ void TestModeAndSpeedParsing() {
     CHECK(upsm::ParseMode("bogus", upsm::PsmMode::Cobra, &ok) == upsm::PsmMode::Cobra && !ok);
     CHECK(upsm::ParseMode("", upsm::PsmMode::Default, &ok) == upsm::PsmMode::Default && !ok);
 
-    // Speed clamping and parsing.
+    // Speed clamping, unlimited keywords, unit suffixes (kmh/kt/mph), and knots helper.
     CHECK(Near(upsm::ClampMaxSpeedKmh(0.0f), 0.0f));
     CHECK(Near(upsm::ClampMaxSpeedKmh(-100.0f), 0.0f));
     CHECK(Near(upsm::ClampMaxSpeedKmh(10.0f), upsm::kMinCustomSpeedKmh));
     CHECK(Near(upsm::ClampMaxSpeedKmh(500.0f), 500.0f));
-    CHECK(Near(upsm::ClampMaxSpeedKmh(99999.0f), upsm::kMaxCustomSpeedKmh));
+    CHECK(Near(upsm::ClampMaxSpeedKmh(999999.0f), upsm::kMaxCustomSpeedKmh));
     CHECK(Near(upsm::ClampMaxSpeedKmh(std::numeric_limits<float>::quiet_NaN()), 0.0f));
     CHECK(Near(upsm::ClampMaxSpeedKmh(std::numeric_limits<float>::infinity()), 0.0f));
 
-    CHECK(Near(upsm::ParseSpeedKmh("3000", 0.0f), 3000.0f));
-    CHECK(Near(upsm::ParseSpeedKmh("\"750.5\"", 0.0f), 750.5f));
-    CHECK(Near(upsm::ParseSpeedKmh("0", 500.0f), 0.0f));
-    CHECK(Near(upsm::ParseSpeedKmh("abc", 500.0f), 500.0f));
-    CHECK(Near(upsm::ParseSpeedKmh("500kmh", 250.0f), 250.0f));
+    CHECK(upsm::KmhToRoundedKnots(0.0f) == 0);
+    CHECK(upsm::KmhToRoundedKnots(500.0f) == 270);
+    CHECK(upsm::KmhToRoundedKnots(1852.0f) == 1000);
+    CHECK(upsm::KmhToRoundedKnots(3000.0f) == 1620);
 
-    // INI parser (BOM, comments, quotes, non-General ignored, invalid mode reported).
-    bool bad = false;
+    float spd = 0.0f;
+    bool unlim = false;
+    CHECK(upsm::ParseSpeedSpec("3000", false, spd, unlim) && Near(spd, 3000.0f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("500kmh", false, spd, unlim) && Near(spd, 500.0f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("1200 km/h", false, spd, unlim) && Near(spd, 1200.0f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("270kt", false, spd, unlim) && Near(spd, 270.0f * 1.852f, 0.05f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("500 knots", false, spd, unlim) && Near(spd, 926.0f, 0.05f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("300", true, spd, unlim) && Near(spd, 300.0f * 1.852f, 0.05f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("500kmh", true, spd, unlim) && Near(spd, 500.0f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("310mph", false, spd, unlim) && Near(spd, 310.0f * 1.609344f, 0.05f) && !unlim);
+    CHECK(upsm::ParseSpeedSpec("unlimited", false, spd, unlim) && unlim && Near(spd, 0.0f));
+    CHECK(upsm::ParseSpeedSpec("ANY", false, spd, unlim) && unlim);
+    CHECK(upsm::ParseSpeedSpec("-1", false, spd, unlim) && unlim);
+    CHECK(upsm::ParseSpeedSpec("default", false, spd, unlim) && !unlim && Near(spd, 0.0f));
+    CHECK(upsm::ParseSpeedSpec("0", false, spd, unlim) && !unlim && Near(spd, 0.0f));
+    spd = 777.0f;
+    unlim = false;
+    CHECK(!upsm::ParseSpeedSpec("abc", false, spd, unlim) && Near(spd, 777.0f) && !unlim);
+    CHECK(!upsm::ParseSpeedSpec("500parsec", false, spd, unlim) && Near(spd, 777.0f) && !unlim);
+
+    // INI parser (BOM, comments, quotes, MaxSpeed / MaxSpeedKmh / MaxSpeedKnots, invalid warnings).
+    bool badMode = false;
+    bool badSpeed = false;
     const std::string ini =
         "\xEF\xBB\xBF; header\n"
         "[General]\n"
         "Mode = \"kulbit\" ; enable all\n"
-        "MaxSpeedKmh = 1200 # comment\n"
+        "MaxSpeed = 650kt # knots suffix\n"
         "VerboseLogging = 0\n"
         "[Other]\n"
         "Mode = disable\n";
-    upsm::Config c = upsm::ParseIniText(ini, &bad);
-    CHECK(!bad);
+    upsm::Config c = upsm::ParseIniText(ini, &badMode, &badSpeed);
+    CHECK(!badMode && !badSpeed);
     CHECK(c.mode == upsm::PsmMode::Kulbit);
-    CHECK(Near(c.maxSpeedKmh, 1200.0f));
+    CHECK(!c.unlimitedSpeed && Near(c.maxSpeedKmh, 650.0f * 1.852f, 0.05f));
     CHECK(!c.verboseLogging);
 
-    upsm::Config cBad = upsm::ParseIniText("[General]\nMode = invalid_val\n", &bad);
-    CHECK(bad);
-    CHECK(cBad.mode == upsm::PsmMode::Default);
+    // Legacy MaxSpeedKmh + MaxSpeedKnots + unlimited.
+    upsm::Config cKmh = upsm::ParseIniText("[General]\nMaxSpeedKmh = 1200\n", &badMode, &badSpeed);
+    CHECK(!badMode && !badSpeed && !cKmh.unlimitedSpeed && Near(cKmh.maxSpeedKmh, 1200.0f));
+    upsm::Config cKt = upsm::ParseIniText("[General]\nMaxSpeedKnots = 1000\n", &badMode, &badSpeed);
+    CHECK(!badMode && !badSpeed && !cKt.unlimitedSpeed && Near(cKt.maxSpeedKmh, 1852.0f, 0.05f));
+    upsm::Config cUnlim = upsm::ParseIniText("[General]\nMode = kulbit\nMaxSpeed = unlimited\n", &badMode, &badSpeed);
+    CHECK(!badMode && !badSpeed && cUnlim.unlimitedSpeed);
+
+    upsm::Config cBad = upsm::ParseIniText("[General]\nMode = invalid_val\nMaxSpeed = fast\n", &badMode, &badSpeed);
+    CHECK(badMode && badSpeed);
+    CHECK(cBad.mode == upsm::PsmMode::Default && !cBad.unlimitedSpeed && Near(cBad.maxSpeedKmh, 0.0f));
 
     std::printf("[PASS] ModeAndSpeedParsing\n");
 }
@@ -155,7 +183,25 @@ void TestComputePsmOutput() {
     r = upsm::ComputePsmOutput(cfg, ac7::kPsm_Cobra, ms500);
     CHECK(r.ability == ac7::kPsm_Cobra && Near(r.speedEndMs, ms500) && !r.changed);
     r = upsm::ComputePsmOutput(cfg, ac7::kPsm_Kulbit, ms500);
-    CHECK(r.ability == ac7::kPsm_Cobra && Near(r.speedEndMs, ms500) && r.changed);
+    CHECK(r.ability == ac7::kPsm_Cobra && Near(r.speedEndMs, ms500) && r.changed && !r.isUnlimited);
+
+    // 6. Unlimited speed mode across Default, Disable, and Kulbit.
+    const float msUnlim = upsm::kUnlimitedSpeedKmh * ac7::kKmhToMs;
+    cfg.unlimitedSpeed = true;
+    cfg.maxSpeedKmh = 0.0f;
+    cfg.mode = upsm::PsmMode::Default;
+    r = upsm::ComputePsmOutput(cfg, ac7::kPsm_None, 0.0f);
+    CHECK(r.ability == ac7::kPsm_None && !r.changed && !r.isUnlimited);
+    r = upsm::ComputePsmOutput(cfg, ac7::kPsm_Cobra, ms500);
+    CHECK(r.ability == ac7::kPsm_Cobra && Near(r.speedEndMs, msUnlim, 1.0f) && r.changed && r.isUnlimited);
+
+    cfg.mode = upsm::PsmMode::Kulbit;
+    r = upsm::ComputePsmOutput(cfg, ac7::kPsm_None, 0.0f);
+    CHECK(r.ability == ac7::kPsm_Kulbit && Near(r.speedEndMs, msUnlim, 1.0f) && r.changed && r.isUnlimited);
+
+    cfg.mode = upsm::PsmMode::Disable;
+    r = upsm::ComputePsmOutput(cfg, ac7::kPsm_Kulbit, ms500);
+    CHECK(r.ability == ac7::kPsm_None && Near(r.speedEndMs, 0.0f) && r.changed && !r.isUnlimited);
 
     std::printf("[PASS] ComputePsmOutput\n");
 }

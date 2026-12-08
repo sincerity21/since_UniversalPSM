@@ -48,7 +48,7 @@ if not ok_init then
     return
 end
 
-log("Initialized UniversalPSM v1.0.0 by sincerity2103 — see UniversalPSM.log for status.")
+log("Initialized UniversalPSM v1.1.0 by sincerity2103 — see UniversalPSM.log for status.")
 
 local reload_fn = package.loadlib(dll_path, "lua_UniversalPSM_Reload")
 local status_fn = package.loadlib(dll_path, "lua_UniversalPSM_Status")

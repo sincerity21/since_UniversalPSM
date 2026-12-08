@@ -14,19 +14,23 @@
 namespace upsm {
 
 enum class PsmMode : ac7::u8 {
-    Default  = 0, // Pass-through (stock aircraft PSM; MaxSpeedKmh still applies if > 0)
+    Default  = 0, // Pass-through (stock aircraft PSM; MaxSpeed still applies to stock PSM planes if set)
     Disable  = 1, // Force None (0) & SpeedEnd = 0 on all aircraft
-    Cobra    = 2, // Force Cobra (1) on all aircraft (stock speed or 500 km/h fallback)
-    Kulbit   = 3, // Force Kulbit (2) on all aircraft (stock speed or 500 km/h fallback)
+    Cobra    = 2, // Force Cobra (1) on all aircraft (stock speed or 500 km/h / 270 kt fallback)
+    Kulbit   = 3, // Force Kulbit (2) on all aircraft (stock speed or 500 km/h / 270 kt fallback)
     CapCobra = 4, // Cap Kulbit (2) -> Cobra (1); keep None (0) and Cobra (1) as stock
 };
 
+static constexpr float kKnotsToKmh        = 1.852f;
+static constexpr float kMphToKmh          = 1.609344f;
 static constexpr float kMinCustomSpeedKmh = 50.0f;
-static constexpr float kMaxCustomSpeedKmh = 10000.0f;
+static constexpr float kMaxCustomSpeedKmh = 100000.0f;
+static constexpr float kUnlimitedSpeedKmh = 100000.0f; // Finite ~Mach 81 cap (~54,000 kt) — avoids FLT_MAX math issues
 
 struct Config {
     PsmMode mode           = PsmMode::Default;
-    float   maxSpeedKmh    = 0.0f; // 0 = stock (or 500 km/h when granting PSM to a non-PSM jet)
+    float   maxSpeedKmh    = 0.0f;  // 0 = stock (or 500 km/h / 270 kt fallback when granting PSM)
+    bool    unlimitedSpeed = false; // true = trigger PSM at any speed (uses kUnlimitedSpeedKmh)
     bool    verboseLogging = true;
 };
 
@@ -34,6 +38,7 @@ struct PsmOutput {
     ac7::u32 ability;
     float    speedEndMs;
     bool     changed;
+    bool     isUnlimited;
 };
 
 inline const char* ModeToString(PsmMode m) {
@@ -54,6 +59,13 @@ inline const char* AbilityToString(ac7::u32 ability) {
         case ac7::kPsm_Kulbit: return "Kulbit";
         default:               return "Unknown";
     }
+}
+
+inline ac7::i32 KmhToRoundedKnots(float kmh) {
+    if (!std::isfinite(kmh) || kmh <= 0.0f) {
+        return 0;
+    }
+    return static_cast<ac7::i32>(std::floor((kmh / kKnotsToKmh) + 0.5f));
 }
 
 inline std::string Trim(const std::string& s) {
@@ -143,23 +155,89 @@ inline float ClampMaxSpeedKmh(float v) {
     return v;
 }
 
-inline float ParseSpeedKmh(const std::string& raw, float fallback) {
-    const std::string s = Trim(StripQuotes(raw));
+// Parses a MaxSpeed value into km/h + unlimited flag.
+// Supports:
+//   - "0", "default", "stock", "auto"                    -> stock / 500 km/h (270 kt) fallback
+//   - "unlimited", "any", "all", "inf", "max", "nolimit", "-1" -> unlimited (any speed)
+//   - "<num>"                                            -> km/h (or knots if defaultUnitIsKnots=true)
+//   - "<num>kmh" / "<num>km/h" / "<num>kph"              -> km/h
+//   - "<num>kt" / "<num>kts" / "<num>knot" / "<num>knots"-> knots (x 1.852 -> km/h)
+//   - "<num>mph"                                         -> mph   (x 1.609344 -> km/h)
+inline bool ParseSpeedSpec(
+    const std::string& raw,
+    bool defaultUnitIsKnots,
+    float& ioMaxSpeedKmh,
+    bool& ioUnlimited)
+{
+    const std::string s = ToLowerAscii(Trim(StripQuotes(raw)));
     if (s.empty()) {
-        return fallback;
+        return false;
     }
+    if (s == "default" || s == "stock" || s == "auto") {
+        ioMaxSpeedKmh = 0.0f;
+        ioUnlimited   = false;
+        return true;
+    }
+    if (s == "unlimited" || s == "unlim" || s == "any" || s == "all"
+        || s == "inf" || s == "infinite" || s == "max" || s == "nolimit" || s == "no_limit")
+    {
+        ioMaxSpeedKmh = 0.0f;
+        ioUnlimited   = true;
+        return true;
+    }
+
     char* end = nullptr;
     const float v = std::strtof(s.c_str(), &end);
-    if (!end || *end != '\0' || !std::isfinite(v)) {
-        return fallback;
+    if (!end || end == s.c_str() || !std::isfinite(v)) {
+        return false;
     }
-    return ClampMaxSpeedKmh(v);
+    const std::string unit = Trim(std::string(end));
+
+    float scale = defaultUnitIsKnots ? kKnotsToKmh : 1.0f;
+    if (unit.empty()) {
+        // Use key's default unit (km/h for MaxSpeed/MaxSpeedKmh, knots for MaxSpeedKnots).
+    } else if (unit == "kmh" || unit == "km/h" || unit == "kph" || unit == "kmph") {
+        scale = 1.0f;
+    } else if (unit == "kt" || unit == "kts" || unit == "knot" || unit == "knots" || unit == "kn") {
+        scale = kKnotsToKmh;
+    } else if (unit == "mph") {
+        scale = kMphToKmh;
+    } else {
+        return false;
+    }
+
+    if (v < 0.0f) {
+        // Negative value (e.g. -1) acts as shorthand for unlimited.
+        if (unit.empty() && std::fabs(v + 1.0f) < 1e-4f) {
+            ioMaxSpeedKmh = 0.0f;
+            ioUnlimited   = true;
+            return true;
+        }
+        ioMaxSpeedKmh = 0.0f;
+        ioUnlimited   = false;
+        return true;
+    }
+    if (v == 0.0f) {
+        ioMaxSpeedKmh = 0.0f;
+        ioUnlimited   = false;
+        return true;
+    }
+    ioMaxSpeedKmh = ClampMaxSpeedKmh(v * scale);
+    ioUnlimited   = false;
+    return true;
 }
 
-inline Config ParseIniText(const std::string& text, bool* outSawInvalidMode = nullptr) {
+inline Config ParseIniText(
+    const std::string& text,
+    bool* outSawInvalidMode = nullptr,
+    bool* outSawInvalidSpeed = nullptr)
+{
     Config cfg;
     if (outSawInvalidMode) {
         *outSawInvalidMode = false;
+    }
+    if (outSawInvalidSpeed) {
+        *outSawInvalidSpeed = false;
     }
     std::istringstream iss(text);
     std::string line;
@@ -197,8 +275,14 @@ inline Config ParseIniText(const std::string& text, bool* outSawInvalidMode = nu
             if (!ok && outSawInvalidMode) {
                 *outSawInvalidMode = true;
             }
-        } else if (key == "maxspeedkmh" || key == "psmmaxspeedkmh") {
-            cfg.maxSpeedKmh = ParseSpeedKmh(val, cfg.maxSpeedKmh);
+        } else if (key == "maxspeed" || key == "psmmaxspeed" || key == "maxspeedkmh" || key == "psmmaxspeedkmh") {
+            if (!ParseSpeedSpec(val, false, cfg.maxSpeedKmh, cfg.unlimitedSpeed) && outSawInvalidSpeed) {
+                *outSawInvalidSpeed = true;
+            }
+        } else if (key == "maxspeedknots" || key == "maxspeedkt" || key == "psmmaxspeedknots" || key == "psmmaxspeedkt") {
+            if (!ParseSpeedSpec(val, true, cfg.maxSpeedKmh, cfg.unlimitedSpeed) && outSawInvalidSpeed) {
+                *outSawInvalidSpeed = true;
+            }
         } else if (key == "verboselogging" || key == "verboselog") {
             cfg.verboseLogging = ParseBool(val, cfg.verboseLogging);
         }
@@ -207,28 +291,35 @@ inline Config ParseIniText(const std::string& text, bool* outSawInvalidMode = nu
 }
 
 inline PsmOutput ComputePsmOutput(const Config& cfg, ac7::u32 origAbility, float origSpeedMs) {
-    ac7::u32 newAbility = origAbility;
-    float    newSpeedMs = origSpeedMs;
+    ac7::u32 newAbility  = origAbility;
+    float    newSpeedMs  = origSpeedMs;
+    bool     isUnlimited = false;
 
-    const float customMs  = (cfg.maxSpeedKmh > 0.0f) ? (ClampMaxSpeedKmh(cfg.maxSpeedKmh) * ac7::kKmhToMs) : 0.0f;
+    const bool  hasSpeedOverride = cfg.unlimitedSpeed || (cfg.maxSpeedKmh > 0.0f);
+    const float overrideMs = cfg.unlimitedSpeed
+        ? (kUnlimitedSpeedKmh * ac7::kKmhToMs)
+        : ((cfg.maxSpeedKmh > 0.0f) ? (ClampMaxSpeedKmh(cfg.maxSpeedKmh) * ac7::kKmhToMs) : 0.0f);
     const float defaultMs = ac7::kDefaultPsmSpeedKmh * ac7::kKmhToMs;
 
     switch (cfg.mode) {
         case PsmMode::Default:
-            if (origAbility != ac7::kPsm_None && customMs > 0.0f) {
-                newSpeedMs = customMs;
+            if (origAbility != ac7::kPsm_None && hasSpeedOverride) {
+                newSpeedMs  = overrideMs;
+                isUnlimited = cfg.unlimitedSpeed;
             }
             break;
 
         case PsmMode::Disable:
-            newAbility = ac7::kPsm_None;
-            newSpeedMs = 0.0f;
+            newAbility  = ac7::kPsm_None;
+            newSpeedMs  = 0.0f;
+            isUnlimited = false;
             break;
 
         case PsmMode::Cobra:
             newAbility = ac7::kPsm_Cobra;
-            if (customMs > 0.0f) {
-                newSpeedMs = customMs;
+            if (hasSpeedOverride) {
+                newSpeedMs  = overrideMs;
+                isUnlimited = cfg.unlimitedSpeed;
             } else if (!(origSpeedMs > 0.0f)) {
                 newSpeedMs = defaultMs;
             }
@@ -236,8 +327,9 @@ inline PsmOutput ComputePsmOutput(const Config& cfg, ac7::u32 origAbility, float
 
         case PsmMode::Kulbit:
             newAbility = ac7::kPsm_Kulbit;
-            if (customMs > 0.0f) {
-                newSpeedMs = customMs;
+            if (hasSpeedOverride) {
+                newSpeedMs  = overrideMs;
+                isUnlimited = cfg.unlimitedSpeed;
             } else if (!(origSpeedMs > 0.0f)) {
                 newSpeedMs = defaultMs;
             }
@@ -247,15 +339,16 @@ inline PsmOutput ComputePsmOutput(const Config& cfg, ac7::u32 origAbility, float
             if (origAbility > ac7::kPsm_Cobra) {
                 newAbility = ac7::kPsm_Cobra;
             }
-            if (newAbility != ac7::kPsm_None && customMs > 0.0f) {
-                newSpeedMs = customMs;
+            if (newAbility != ac7::kPsm_None && hasSpeedOverride) {
+                newSpeedMs  = overrideMs;
+                isUnlimited = cfg.unlimitedSpeed;
             }
             break;
     }
 
     const bool abilityDiff = (newAbility != origAbility);
     const bool speedDiff   = (std::fabs(newSpeedMs - origSpeedMs) > 1e-3f);
-    return PsmOutput{ newAbility, newSpeedMs, abilityDiff || speedDiff };
+    return PsmOutput{ newAbility, newSpeedMs, abilityDiff || speedDiff, isUnlimited };
 }
 
 } // namespace upsm

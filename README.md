@@ -14,15 +14,21 @@ Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Comb
 
 | `Mode` | Aliases | Effect |
 | :--- | :--- | :--- |
-| **`default`** *(shipped default)* | `stock`, `off`, `0` | Pass-through — keeps every aircraft's stock PSM capability. *(If `MaxSpeedKmh > 0`, still overrides max entry speed on stock PSM aircraft.)* |
-| **`disable`** | `disabled`, `none`, `no_psm`, `nopsm` | Disables PSM on **all** aircraft (`EDriftPostStallManeuverability::None`, speed cap `0`). Normal High-G turns remain unaffected. |
+| **`default`** *(shipped default)* | `stock`, `off`, `0` | Pass-through — keeps every aircraft's normal PSM. *(If `MaxSpeed` is set, still overrides the entry speed limit on planes that already have PSM.)* |
+| **`disable`** | `disabled`, `none`, `no_psm`, `nopsm` | Disables PSM on **all** aircraft (`EDriftPostStallManeuverability::None`, speed `0`). Normal High-G turns remain unaffected. |
 | **`cobra`** | `1` | Grants **Cobra** (partial PSM) to **all** aircraft. |
 | **`kulbit`** | `enable`, `enabled`, `all`, `full`, `2` | Grants **Kulbit** (full PSM) to **all** aircraft. |
 | **`cap_cobra`** | `capcobra`, `cap`, `limit_cobra` | Caps **Kulbit → Cobra** while leaving non-PSM and Cobra aircraft unchanged. |
 
-### `MaxSpeedKmh`
-- **`0`** *(default)* — Preserves each aircraft's own `DriftPostStallManeuverSpeedEnd`, or applies AC7's stock **`500 km/h`** cap when granting `cobra`/`kulbit` to a non-PSM jet whose stock value is `0`.
-- **`50`–`10000`** — Overrides the maximum PSM entry speed (in `km/h`) for any aircraft with active PSM (e.g. `500` to strictly enforce stock speed even on all-speed add-ons, or `3000` for all-speed PSM).
+### `MaxSpeed` (Entry Speed Limit — km/h, knots, or unlimited)
+In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the aircraft's entry speed threshold (stock AC7 is **`500 km/h` / `270 kt`**, down to the plane's `~100 km/h` / `54 kt` floor). Works regardless of whether your in-game HUD shows `km/h` or `kt`.
+
+- **`0`** *(or `default` / `stock`)* — Keeps each plane's normal limit, or uses stock **`500 km/h` (`270 kt`)** when giving `cobra`/`kulbit` to a non-PSM jet.
+- **`unlimited`** *(or `any` / `all` / `-1`)* — Trigger PSM at **any speed** (no need to slow down; sets finite cap `100,000 km/h` / `~54,000 kt`).
+- **`<number>`** *(or `<number>kmh` / `km/h`)* — Custom limit in **km/h** (e.g. `500`, `1200kmh`, `3000`; clamped to `50..100,000 km/h`).
+- **`<number>kt`** *(or `kts` / `knot` / `knots`)* — Custom limit in **knots** (e.g. `270kt`, `650 kt`, `1620 knots`; `1 kt = 1.852 km/h`).
+- **`<number>mph`** — Custom limit in **mph** (e.g. `310mph`).
+- Backward-compatible INI key aliases: **`MaxSpeedKmh`** (bare numbers = km/h) and **`MaxSpeedKnots`** / **`MaxSpeedKt`** (bare numbers = knots). `UniversalPSM.log` prints both `km/h` and `kt`.
 
 ---
 

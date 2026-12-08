@@ -1,4 +1,4 @@
-// UniversalPSM v1.0.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
+// UniversalPSM v1.1.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
 //
 // Configurable, universal runtime Post-Stall Maneuver (PSM) override covering all base, DLC,
 // VR, and add-on aircraft without editing .pak / PlayerPlaneConfig DataTables.
@@ -34,7 +34,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 constexpr const char* kAuthor  = "sincerity2103";
 
 using FnGetFlightParam     = ac7::u8(__fastcall*)(void* paramSubobj, void* outFlightParam);
@@ -71,6 +71,7 @@ struct State {
     // Atomic snapshot for lock-free per-tick reads inside Hook_GetFlightParam.
     std::atomic<ac7::u32> atomicMode{ 0u };
     std::atomic<ac7::u32> atomicMaxSpeedBits{ 0u };
+    std::atomic<ac7::u32> atomicUnlimited{ 0u };
     std::atomic<ac7::u32> atomicVerbose{ 1u };
     std::atomic<ac7::u32> atomicGen{ 1u };
 
@@ -85,6 +86,7 @@ struct State {
     ac7::u32    lastNewAbility  = 0xFFFFFFFFu;
     ac7::i32    lastOrigKmh     = -1;
     ac7::i32    lastNewKmh      = -1;
+    bool        lastUnlimited   = false;
     bool        lastMpStandby   = false;
     bool        hasObserved     = false;
 };
@@ -102,6 +104,7 @@ struct CsLock {
 void PublishAtomicConfigLocked() {
     g_State.atomicMode.store(static_cast<ac7::u32>(g_State.cfg.mode), std::memory_order_relaxed);
     g_State.atomicMaxSpeedBits.store(FloatToBits(g_State.cfg.maxSpeedKmh), std::memory_order_relaxed);
+    g_State.atomicUnlimited.store(g_State.cfg.unlimitedSpeed ? 1u : 0u, std::memory_order_relaxed);
     g_State.atomicVerbose.store(g_State.cfg.verboseLogging ? 1u : 0u, std::memory_order_relaxed);
     g_State.atomicGen.fetch_add(1u, std::memory_order_release);
 }
@@ -149,33 +152,53 @@ void LogInfo(const char* fmt, ...) {
     std::fflush(g_State.logFile);
 }
 
-bool LoadConfigFromDiskLocked(bool* outInvalidMode) {
+std::string FormatSpeedDual(ac7::i32 kmh, bool isUnlimited) {
+    if (isUnlimited) {
+        return "unlimited";
+    }
+    const ac7::i32 kt = upsm::KmhToRoundedKnots(static_cast<float>(kmh));
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%d km/h / %d kt", kmh, kt);
+    return buf;
+}
+
+bool LoadConfigFromDiskLocked(bool* outInvalidMode, bool* outInvalidSpeed) {
     if (outInvalidMode) {
         *outInvalidMode = false;
+    }
+    if (outInvalidSpeed) {
+        *outInvalidSpeed = false;
     }
     std::ifstream ifs(g_State.iniPath.c_str(), std::ios::in | std::ios::binary);
     if (!ifs.is_open()) {
         g_State.cfg = upsm::Config();
         PublishAtomicConfigLocked();
-        LogInfo("UniversalPSM.ini not found; using built-in defaults (Mode=default, MaxSpeedKmh=0).");
+        LogInfo("UniversalPSM.ini not found; using built-in defaults (Mode=default, MaxSpeed=0).");
         return false;
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    g_State.cfg = upsm::ParseIniText(oss.str(), outInvalidMode);
+    g_State.cfg = upsm::ParseIniText(oss.str(), outInvalidMode, outInvalidSpeed);
     PublishAtomicConfigLocked();
     return true;
 }
 
 void LogConfigSummaryLocked(const char* prefix) {
-    if (g_State.cfg.maxSpeedKmh > 0.0f) {
-        LogInfo("%s: Mode=%s MaxSpeedKmh=%.1f Verbose=%d (online MP auto-standby=on)",
+    if (g_State.cfg.unlimitedSpeed) {
+        LogInfo("%s: Mode=%s MaxSpeed=unlimited (any speed) Verbose=%d (online MP auto-standby=on)",
             prefix,
             upsm::ModeToString(g_State.cfg.mode),
-            static_cast<double>(g_State.cfg.maxSpeedKmh),
+            g_State.cfg.verboseLogging ? 1 : 0);
+    } else if (g_State.cfg.maxSpeedKmh > 0.0f) {
+        const ac7::i32 kmh = static_cast<ac7::i32>(std::floor(g_State.cfg.maxSpeedKmh + 0.5f));
+        const ac7::i32 kt  = upsm::KmhToRoundedKnots(g_State.cfg.maxSpeedKmh);
+        LogInfo("%s: Mode=%s MaxSpeed=%d km/h (%d kt) Verbose=%d (online MP auto-standby=on)",
+            prefix,
+            upsm::ModeToString(g_State.cfg.mode),
+            kmh, kt,
             g_State.cfg.verboseLogging ? 1 : 0);
     } else {
-        LogInfo("%s: Mode=%s MaxSpeedKmh=0 (stock / 500 km/h fallback) Verbose=%d (online MP auto-standby=on)",
+        LogInfo("%s: Mode=%s MaxSpeed=default (stock / 500 km/h = 270 kt fallback) Verbose=%d (online MP auto-standby=on)",
             prefix,
             upsm::ModeToString(g_State.cfg.mode),
             g_State.cfg.verboseLogging ? 1 : 0);
@@ -248,10 +271,11 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     upsm::Config snap;
     snap.mode           = static_cast<upsm::PsmMode>(g_State.atomicMode.load(std::memory_order_relaxed));
     snap.maxSpeedKmh    = BitsToFloat(g_State.atomicMaxSpeedBits.load(std::memory_order_relaxed));
+    snap.unlimitedSpeed = (g_State.atomicUnlimited.load(std::memory_order_relaxed) != 0u);
     snap.verboseLogging = (g_State.atomicVerbose.load(std::memory_order_relaxed) != 0u);
 
     const bool mpStandby = IsOnlineMultiplayerWorld(g_State.gameBase);
-    upsm::PsmOutput res{ origAbility, origSpeedMs, false };
+    upsm::PsmOutput res{ origAbility, origSpeedMs, false, false };
     if (!mpStandby) {
         res = upsm::ComputePsmOutput(snap, origAbility, origSpeedMs);
         if (res.changed) {
@@ -271,12 +295,15 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
         && g_State.lastNewAbility == res.ability
         && g_State.lastOrigKmh == origKmh
         && g_State.lastNewKmh == newKmh
+        && g_State.lastUnlimited == res.isUnlimited
         && g_State.lastMpStandby == mpStandby)
     {
         return ok;
     }
 
     const ac7::i32 planeId = *reinterpret_cast<const ac7::i32*>(plane + ac7::kPlane_PlaneTypeID);
+    const std::string origStr = FormatSpeedDual(origKmh, false);
+    const std::string newStr  = FormatSpeedDual(newKmh, res.isUnlimited);
     CsLock lock(g_State.cs);
     g_State.lastPlane       = plane;
     g_State.lastPlaneId     = planeId;
@@ -285,23 +312,24 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     g_State.lastNewAbility  = res.ability;
     g_State.lastOrigKmh     = origKmh;
     g_State.lastNewKmh      = newKmh;
+    g_State.lastUnlimited   = res.isUnlimited;
     g_State.lastMpStandby   = mpStandby;
     g_State.hasObserved     = true;
 
     if (mpStandby) {
-        LogInfo("Online multiplayer detected (NetDriver active); standing down to stock PSM on planeID=%d (%s, %d km/h).",
-            planeId, upsm::AbilityToString(origAbility), origKmh);
+        LogInfo("Online multiplayer detected (NetDriver active); standing down to stock PSM on planeID=%d (%s, %s).",
+            planeId, upsm::AbilityToString(origAbility), origStr.c_str());
     } else if (res.changed) {
-        LogInfo("PSM override on planeID=%d (mode=%s): stock=%s (%d km/h) -> active=%s (%d km/h).",
+        LogInfo("PSM override on planeID=%d (mode=%s): stock=%s (%s) -> active=%s (%s).",
             planeId,
             upsm::ModeToString(snap.mode),
-            upsm::AbilityToString(origAbility), origKmh,
-            upsm::AbilityToString(res.ability), newKmh);
+            upsm::AbilityToString(origAbility), origStr.c_str(),
+            upsm::AbilityToString(res.ability), newStr.c_str());
     } else if (snap.verboseLogging) {
-        LogInfo("PSM pass-through on planeID=%d (mode=%s): %s (%d km/h).",
+        LogInfo("PSM pass-through on planeID=%d (mode=%s): %s (%s).",
             planeId,
             upsm::ModeToString(snap.mode),
-            upsm::AbilityToString(origAbility), origKmh);
+            upsm::AbilityToString(origAbility), origStr.c_str());
     }
     return ok;
 }
@@ -322,12 +350,16 @@ int __stdcall UniversalPSM_Init() {
     LogInfo("=== UniversalPSM v%s by %s initializing ===", kVersion, kAuthor);
 
     bool invalidMode = false;
-    if (LoadConfigFromDiskLocked(&invalidMode)) {
+    bool invalidSpeed = false;
+    if (LoadConfigFromDiskLocked(&invalidMode, &invalidSpeed)) {
         LogInfo("Loaded UniversalPSM.ini.");
     }
     if (invalidMode) {
         LogInfo("WARN: Unrecognized Mode in UniversalPSM.ini; kept Mode=%s (valid: default, disable, cobra, kulbit, cap_cobra).",
             upsm::ModeToString(g_State.cfg.mode));
+    }
+    if (invalidSpeed) {
+        LogInfo("WARN: Unrecognized MaxSpeed in UniversalPSM.ini (valid: 0/default, unlimited/any, or e.g. 500, 500kmh, 270kt, 310mph).");
     }
     LogConfigSummaryLocked("Config");
 
@@ -416,10 +448,14 @@ int __stdcall UniversalPSM_Reload() {
     }
     LogInfo("Reloading UniversalPSM.ini...");
     bool invalidMode = false;
-    LoadConfigFromDiskLocked(&invalidMode);
+    bool invalidSpeed = false;
+    LoadConfigFromDiskLocked(&invalidMode, &invalidSpeed);
     if (invalidMode) {
         LogInfo("WARN: Unrecognized Mode in UniversalPSM.ini; kept Mode=%s (valid: default, disable, cobra, kulbit, cap_cobra).",
             upsm::ModeToString(g_State.cfg.mode));
+    }
+    if (invalidSpeed) {
+        LogInfo("WARN: Unrecognized MaxSpeed in UniversalPSM.ini (valid: 0/default, unlimited/any, or e.g. 500, 500kmh, 270kt, 310mph).");
     }
     LogConfigSummaryLocked("Config");
     return g_State.active ? 1 : 0;
@@ -431,13 +467,15 @@ int __stdcall UniversalPSM_GetStatus() {
     }
     CsLock lock(g_State.cs);
     if (g_State.hasObserved) {
-        LogInfo("Status: active=%d hooks=%d mpStandby=%d lastPlaneID=%d stock=%s (%d km/h) activePsm=%s (%d km/h)",
+        const std::string origStr = FormatSpeedDual(g_State.lastOrigKmh, false);
+        const std::string newStr  = FormatSpeedDual(g_State.lastNewKmh, g_State.lastUnlimited);
+        LogInfo("Status: active=%d hooks=%d mpStandby=%d lastPlaneID=%d stock=%s (%s) activePsm=%s (%s)",
             g_State.active ? 1 : 0,
             g_State.hooksCount,
             g_State.lastMpStandby ? 1 : 0,
             g_State.lastPlaneId,
-            upsm::AbilityToString(g_State.lastOrigAbility), g_State.lastOrigKmh,
-            upsm::AbilityToString(g_State.lastNewAbility), g_State.lastNewKmh);
+            upsm::AbilityToString(g_State.lastOrigAbility), origStr.c_str(),
+            upsm::AbilityToString(g_State.lastNewAbility), newStr.c_str());
     } else {
         LogInfo("Status: active=%d hooks=%d (no player flight tick observed yet)",
             g_State.active ? 1 : 0,
