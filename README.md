@@ -45,12 +45,8 @@ Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://ww
      Scripts\
        main.lua
    ```
-2. If your UE4SS uses `mods.txt`, add:
-   ```text
-   UniversalPSM : 1
-   ```
-3. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through).
-4. Optional UE4SS console commands (live mid-mission, takes effect on the very next flight tick):
+2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through).
+3. Optional UE4SS console commands (live mid-mission, takes effect on the very next flight tick):
    - `universalpsm_reload` — reload `UniversalPSM.ini`
    - `universalpsm_status` — write hook, mode, and last observed aircraft PSM state to `UniversalPSM.log`
 
