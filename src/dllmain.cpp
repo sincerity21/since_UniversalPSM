@@ -1,4 +1,4 @@
-// UniversalPSM v1.1.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
+// UniversalPSM v1.1.1 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
 //
 // Configurable, universal runtime Post-Stall Maneuver (PSM) override covering all base, DLC,
 // VR, and add-on aircraft without editing .pak / PlayerPlaneConfig DataTables.
@@ -34,7 +34,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.1.0";
+constexpr const char* kVersion = "1.1.1";
 constexpr const char* kAuthor  = "sincerity2103";
 
 using FnGetFlightParam     = ac7::u8(__fastcall*)(void* paramSubobj, void* outFlightParam);
@@ -371,13 +371,12 @@ int __stdcall UniversalPSM_Init() {
     auto* base = reinterpret_cast<ac7::u8*>(exeMod);
     ac7::u32 stamp = 0;
     ac7::u32 imgSize = 0;
-    if (!ac7::CheckPeIdentity(base, ac7::kExpectedSizeOfImage, &stamp, &imgSize)) {
-        LogInfo("SKIP: Host executable does not match Steam Ace7Game.exe 2022-11-02 (stamp=0x%08X size=0x%08X); 0 hooks installed.",
-            stamp, imgSize);
+    if (!ac7::ReadPe64ImageInfo(base, &stamp, &imgSize)) {
+        LogInfo("ERROR: Host executable is not a 64-bit PE; 0 hooks installed.");
         return 0;
     }
     g_State.gameBase = base;
-    LogInfo("Verified Ace7Game.exe @ %p (TimeDateStamp=0x%08X, GUID matched).", base, stamp);
+    LogInfo("Host executable @ %p (TimeDateStamp=0x%08X SizeOfImage=0x%08X).", base, stamp, imgSize);
 
     if (!g_State.pool.Init(2)) {
         LogInfo("ERROR: VirtualAlloc failed for trampoline pool.");

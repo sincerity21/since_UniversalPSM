@@ -81,9 +81,10 @@ build.bat path\to\reference_image.bin
 
 ## AI Usage & Collaboration
 
-Developed collaboratively by **Fawwaz Shahrom (sincerity21 / sincerity2103)** with assistance from **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation).
+Developed collaboratively by **Fawwaz Shahrom (sincerity21 / sincerity2103)** with assistance from **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation). **v1.1.1** removed the Steam executable identity gate with **Grok 4.7 (SpaceXAI)**. Grok does not have a GitHub user account, so that work is attributed here and via a `Co-Authored-By:` trailer.
 
 ## Credits
+- **Grok 4.7 (SpaceXAI)** — AI collaborator (v1.1.1: drop the executable identity gate and ship the release).
 - **RE-UE4SS** — Unreal Engine 4/5 Scripting System
 - **kosnag / glgen / Rythus** — UE4SS build for Ace Combat 7 (Nexus Mods #2474)
 
