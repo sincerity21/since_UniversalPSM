@@ -1,4 +1,4 @@
-// UniversalPSM v1.1.1 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
+// UniversalPSM v1.2.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
 //
 // Configurable, universal runtime Post-Stall Maneuver (PSM) override covering all base, DLC,
 // VR, and add-on aircraft without editing .pak / PlayerPlaneConfig DataTables.
@@ -34,24 +34,12 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.1.1";
+constexpr const char* kVersion = "1.2.0";
 constexpr const char* kAuthor  = "sincerity2103";
 
 using FnGetFlightParam     = ac7::u8(__fastcall*)(void* paramSubobj, void* outFlightParam);
 using FnIsPlayerControlled = ac7::u8(__fastcall*)(void* playerPlane);
 using FnViewportGetWorld   = void*(__fastcall*)(void* viewport);
-
-inline ac7::u32 FloatToBits(float f) {
-    ac7::u32 bits = 0;
-    std::memcpy(&bits, &f, sizeof(bits));
-    return bits;
-}
-
-inline float BitsToFloat(ac7::u32 bits) {
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-}
 
 struct State {
     CRITICAL_SECTION cs;
@@ -67,28 +55,26 @@ struct State {
     bool             active      = false;
     int              hooksCount  = 0;
 
-    upsm::Config     cfg;
-    // Atomic snapshot for lock-free per-tick reads inside Hook_GetFlightParam.
-    std::atomic<ac7::u32> atomicMode{ 0u };
-    std::atomic<ac7::u32> atomicMaxSpeedBits{ 0u };
-    std::atomic<ac7::u32> atomicUnlimited{ 0u };
-    std::atomic<ac7::u32> atomicVerbose{ 1u };
-    std::atomic<ac7::u32> atomicGen{ 1u };
+    upsm::Config          cfg;
+    ac7::u32              configGen = 0u;
+    // Single 64-bit atomic snapshot for tear-free per-tick reads inside Hook_GetFlightParam.
+    std::atomic<ac7::u64> atomicSnapshot{ 0ull };
 
     hook::TrampolinePool pool;
     hook::Detour         detGetFlightParam;
+    std::atomic<ac7::i32> inFlight{ 0 };
 
-    // One-shot transition tracker (guarded by cs, updated only on change).
-    const void* lastPlane       = nullptr;
-    ac7::i32    lastPlaneId     = -1;
-    ac7::u32    lastGen         = 0;
-    ac7::u32    lastOrigAbility = 0xFFFFFFFFu;
-    ac7::u32    lastNewAbility  = 0xFFFFFFFFu;
-    ac7::i32    lastOrigKmh     = -1;
-    ac7::i32    lastNewKmh      = -1;
-    bool        lastUnlimited   = false;
-    bool        lastMpStandby   = false;
-    bool        hasObserved     = false;
+    // One-shot transition tracker (written under cs, gated by atomic hasObserved).
+    const void*       lastPlane       = nullptr;
+    ac7::i32          lastPlaneId     = -1;
+    ac7::u32          lastGen         = 0;
+    ac7::u32          lastOrigAbility = 0xFFFFFFFFu;
+    ac7::u32          lastNewAbility  = 0xFFFFFFFFu;
+    ac7::i32          lastOrigKmh     = -1;
+    ac7::i32          lastNewKmh      = -1;
+    bool              lastUnlimited   = false;
+    bool              lastMpStandby   = false;
+    std::atomic<bool> hasObserved{ false };
 };
 
 State g_State;
@@ -101,12 +87,43 @@ struct CsLock {
     CRITICAL_SECTION& cs;
 };
 
+struct InFlightGuard {
+    explicit InFlightGuard(std::atomic<ac7::i32>& c) : counter(c) {
+        counter.fetch_add(1, std::memory_order_acquire);
+    }
+    ~InFlightGuard() {
+        counter.fetch_sub(1, std::memory_order_release);
+    }
+    InFlightGuard(const InFlightGuard&) = delete;
+    InFlightGuard& operator=(const InFlightGuard&) = delete;
+    std::atomic<ac7::i32>& counter;
+};
+
 void PublishAtomicConfigLocked() {
-    g_State.atomicMode.store(static_cast<ac7::u32>(g_State.cfg.mode), std::memory_order_relaxed);
-    g_State.atomicMaxSpeedBits.store(FloatToBits(g_State.cfg.maxSpeedKmh), std::memory_order_relaxed);
-    g_State.atomicUnlimited.store(g_State.cfg.unlimitedSpeed ? 1u : 0u, std::memory_order_relaxed);
-    g_State.atomicVerbose.store(g_State.cfg.verboseLogging ? 1u : 0u, std::memory_order_relaxed);
-    g_State.atomicGen.fetch_add(1u, std::memory_order_release);
+    g_State.configGen = (g_State.configGen + 1u) & upsm::kConfigGenMask;
+    if (g_State.configGen == 0u) {
+        g_State.configGen = 1u;
+    }
+    const ac7::u64 packed = upsm::PackConfigSnapshot(g_State.cfg, g_State.configGen);
+    g_State.atomicSnapshot.store(packed, std::memory_order_release);
+}
+
+bool ReadLoadedPe64Info(const ac7::u8* base, ac7::u32* outStamp, ac7::u32* outSizeOfImage) {
+    if (!base || !hook::IsCommittedReadable(base, 0x40u)) {
+        return false;
+    }
+    ac7::u32 e_lfanew = 0;
+    for (int i = 0; i < 4; ++i) {
+        e_lfanew |= static_cast<ac7::u32>(base[0x3C + i]) << (i * 8);
+    }
+    if (e_lfanew < 0x40u || e_lfanew > 0x1000u) {
+        return false;
+    }
+    const std::size_t headerEnd = static_cast<std::size_t>(e_lfanew) + 0x108u;
+    if (!hook::IsCommittedReadable(base + e_lfanew, 0x108u)) {
+        return false;
+    }
+    return ac7::ReadPe64ImageInfo(base, headerEnd, outStamp, outSizeOfImage);
 }
 
 void InitPaths(HMODULE mod) {
@@ -180,25 +197,29 @@ bool LoadConfigFromDiskLocked(bool* outInvalidMode, bool* outInvalidSpeed) {
     oss << ifs.rdbuf();
     g_State.cfg = upsm::ParseIniText(oss.str(), outInvalidMode, outInvalidSpeed);
     PublishAtomicConfigLocked();
+    if (g_State.cfg.hasOutdatedIni) {
+        LogInfo("WARN: Outdated UniversalPSM.ini detected (%s) — please replace UniversalPSM.ini with v%s.",
+            g_State.cfg.outdatedDetail.c_str(), kVersion);
+    }
     return true;
 }
 
 void LogConfigSummaryLocked(const char* prefix) {
     if (g_State.cfg.unlimitedSpeed) {
-        LogInfo("%s: Mode=%s MaxSpeed=unlimited (any speed) Verbose=%d (online MP auto-standby=on)",
+        LogInfo("%s: Mode=%s MaxSpeed=unlimited (any speed) VerboseLog=%d (online MP auto-standby=on)",
             prefix,
             upsm::ModeToString(g_State.cfg.mode),
             g_State.cfg.verboseLogging ? 1 : 0);
     } else if (g_State.cfg.maxSpeedKmh > 0.0f) {
         const ac7::i32 kmh = static_cast<ac7::i32>(std::floor(g_State.cfg.maxSpeedKmh + 0.5f));
         const ac7::i32 kt  = upsm::KmhToRoundedKnots(g_State.cfg.maxSpeedKmh);
-        LogInfo("%s: Mode=%s MaxSpeed=%d km/h (%d kt) Verbose=%d (online MP auto-standby=on)",
+        LogInfo("%s: Mode=%s MaxSpeed=%d km/h (%d kt) VerboseLog=%d (online MP auto-standby=on)",
             prefix,
             upsm::ModeToString(g_State.cfg.mode),
             kmh, kt,
             g_State.cfg.verboseLogging ? 1 : 0);
     } else {
-        LogInfo("%s: Mode=%s MaxSpeed=default (stock / 500 km/h = 270 kt fallback) Verbose=%d (online MP auto-standby=on)",
+        LogInfo("%s: Mode=%s MaxSpeed=default (stock / 500 km/h = 270 kt fallback) VerboseLog=%d (online MP auto-standby=on)",
             prefix,
             upsm::ModeToString(g_State.cfg.mode),
             g_State.cfg.verboseLogging ? 1 : 0);
@@ -243,6 +264,7 @@ inline ac7::i32 MsToRoundedKmh(float ms) {
 
 // Hook #1: APlayerPlane::IPlayerPlaneParamProvider::GetFlightParam (0x0081A140)
 ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) {
+    InFlightGuard guard(g_State.inFlight);
     const auto orig = g_State.detGetFlightParam.Original<FnGetFlightParam>();
     const ac7::u8 ok = orig(paramSubobj, outFlightParam);
     if (ok == 0 || !paramSubobj || !outFlightParam) {
@@ -267,12 +289,9 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     const ac7::u32 origAbility = *pAbility;
     const float    origSpeedMs = *pSpeedMs;
 
-    const ac7::u32 gen = g_State.atomicGen.load(std::memory_order_acquire);
     upsm::Config snap;
-    snap.mode           = static_cast<upsm::PsmMode>(g_State.atomicMode.load(std::memory_order_relaxed));
-    snap.maxSpeedKmh    = BitsToFloat(g_State.atomicMaxSpeedBits.load(std::memory_order_relaxed));
-    snap.unlimitedSpeed = (g_State.atomicUnlimited.load(std::memory_order_relaxed) != 0u);
-    snap.verboseLogging = (g_State.atomicVerbose.load(std::memory_order_relaxed) != 0u);
+    ac7::u32 gen = 0u;
+    upsm::UnpackConfigSnapshot(g_State.atomicSnapshot.load(std::memory_order_acquire), snap, gen);
 
     const bool mpStandby = IsOnlineMultiplayerWorld(g_State.gameBase);
     upsm::PsmOutput res{ origAbility, origSpeedMs, false, false };
@@ -288,7 +307,7 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     const ac7::i32 newKmh  = MsToRoundedKmh(res.speedEndMs);
 
     // Fast path: skip lock & logging once this plane/config state has already been recorded.
-    if (g_State.hasObserved
+    if (g_State.hasObserved.load(std::memory_order_acquire)
         && g_State.lastPlane == plane
         && g_State.lastGen == gen
         && g_State.lastOrigAbility == origAbility
@@ -314,7 +333,7 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     g_State.lastNewKmh      = newKmh;
     g_State.lastUnlimited   = res.isUnlimited;
     g_State.lastMpStandby   = mpStandby;
-    g_State.hasObserved     = true;
+    g_State.hasObserved.store(true, std::memory_order_release);
 
     if (mpStandby) {
         LogInfo("Online multiplayer detected (NetDriver active); standing down to stock PSM on planeID=%d (%s, %s).",
@@ -371,12 +390,17 @@ int __stdcall UniversalPSM_Init() {
     auto* base = reinterpret_cast<ac7::u8*>(exeMod);
     ac7::u32 stamp = 0;
     ac7::u32 imgSize = 0;
-    if (!ac7::ReadPe64ImageInfo(base, &stamp, &imgSize)) {
-        LogInfo("ERROR: Host executable is not a 64-bit PE; 0 hooks installed.");
+    if (!ReadLoadedPe64Info(base, &stamp, &imgSize)) {
+        LogInfo("ERROR: Host executable is not a readable 64-bit PE; 0 hooks installed.");
+        return 0;
+    }
+    LogInfo("Host executable @ %p (TimeDateStamp=0x%08X SizeOfImage=0x%08X).", base, stamp, imgSize);
+    if (!ac7::IsExpectedBuildPeInfo(stamp, imgSize)) {
+        LogInfo("ERROR: Host executable does not match supported Nov 2022 Ace7Game.exe build (expected TimeDateStamp=0x%08X SizeOfImage=0x%08X); 0 hooks installed.",
+            ac7::kExpectedTimeDateStamp, ac7::kExpectedSizeOfImage);
         return 0;
     }
     g_State.gameBase = base;
-    LogInfo("Host executable @ %p (TimeDateStamp=0x%08X SizeOfImage=0x%08X).", base, stamp, imgSize);
 
     if (!g_State.pool.Init(2)) {
         LogInfo("ERROR: VirtualAlloc failed for trampoline pool.");
@@ -427,10 +451,17 @@ void __stdcall UniversalPSM_Shutdown() {
     if (g_State.active) {
         LogInfo("Shutting down UniversalPSM (removing %d hook)...", g_State.hooksCount);
         g_State.detGetFlightParam.Uninstall();
-        g_State.pool.Destroy();
+        for (int attempt = 0; attempt < 100 && g_State.inFlight.load(std::memory_order_acquire) > 0; ++attempt) {
+            ::Sleep(1);
+        }
+        if (g_State.inFlight.load(std::memory_order_acquire) == 0) {
+            g_State.pool.Destroy();
+        } else {
+            LogInfo("WARN: Hook invocation still in flight during shutdown; leaving trampoline pool mapped.");
+        }
         g_State.hooksCount = 0;
         g_State.active = false;
-        g_State.hasObserved = false;
+        g_State.hasObserved.store(false, std::memory_order_release);
         g_State.lastPlane = nullptr;
     }
     g_State.initialized = false;
@@ -465,7 +496,7 @@ int __stdcall UniversalPSM_GetStatus() {
         return 0;
     }
     CsLock lock(g_State.cs);
-    if (g_State.hasObserved) {
+    if (g_State.hasObserved.load(std::memory_order_acquire)) {
         const std::string origStr = FormatSpeedDual(g_State.lastOrigKmh, false);
         const std::string newStr  = FormatSpeedDual(g_State.lastNewKmh, g_State.lastUnlimited);
         LogInfo("Status: active=%d hooks=%d mpStandby=%d lastPlaneID=%d stock=%s (%s) activePsm=%s (%s)",

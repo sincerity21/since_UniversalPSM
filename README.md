@@ -45,7 +45,7 @@ Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://ww
      Scripts\
        main.lua
    ```
-2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through).
+2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through; `[General] VerboseLog = 1` controls detailed logging — if upgrading from v1.1.x, replace `UniversalPSM.ini`).
 3. Optional UE4SS console commands (live mid-mission, takes effect on the very next flight tick):
    - `universalpsm_reload` — reload `UniversalPSM.ini`
    - `universalpsm_status` — write hook, mode, and last observed aircraft PSM state to `UniversalPSM.log`
@@ -81,7 +81,7 @@ build.bat path\to\reference_image.bin
 
 ## AI Usage & Collaboration
 
-Developed collaboratively by **Fawwaz Shahrom (sincerity21 / sincerity2103)** with assistance from **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation). **v1.1.1** removed the Steam executable identity gate with **Grok 4.7 (SpaceXAI)**. Grok does not have a GitHub user account, so that work is attributed here and via a `Co-Authored-By:` trailer.
+Developed collaboratively by **Fawwaz Shahrom (sincerity21 / sincerity2103)** with assistance from **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation). **v1.1.1** removed the Steam executable identity gate with **Grok 4.7 (SpaceXAI)**; **v1.2.0** standardized `UniversalPSM.ini` (`VerboseLog`), verified build compatibility via Nov 2022 PE header + prologue checks (zero DRM/Steam checks), and hardened atomic live-reload snapshots and shutdown draining. Grok does not have a GitHub user account, so that work is attributed here and via a `Co-Authored-By:` trailer.
 
 ## Credits
 - **Grok 4.7 (SpaceXAI)** — AI collaborator (v1.1.1: drop the executable identity gate and ship the release).

@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 
@@ -32,6 +33,8 @@ struct Config {
     float   maxSpeedKmh    = 0.0f;  // 0 = stock (or 500 km/h / 270 kt fallback when granting PSM)
     bool    unlimitedSpeed = false; // true = trigger PSM at any speed (uses kUnlimitedSpeedKmh)
     bool    verboseLogging = true;
+    bool    hasOutdatedIni = false;
+    std::string outdatedDetail;
 };
 
 struct PsmOutput {
@@ -40,6 +43,38 @@ struct PsmOutput {
     bool     changed;
     bool     isUnlimited;
 };
+
+static constexpr ac7::u32 kConfigGenMask = 0x03FFFFFFu; // 26-bit generation counter
+
+// Packs live PSM settings + generation counter into a single 64-bit word for tear-free atomic reads.
+// Layout: [0..31] maxSpeedKmh float bits, [32..35] mode, [36] unlimited, [37] verbose, [38..63] gen.
+inline ac7::u64 PackConfigSnapshot(const Config& cfg, ac7::u32 gen) {
+    ac7::u32 speedBits = 0;
+    std::memcpy(&speedBits, &cfg.maxSpeedKmh, sizeof(speedBits));
+    const ac7::u64 modeBits   = static_cast<ac7::u64>(static_cast<ac7::u8>(cfg.mode) & 0x0Fu);
+    const ac7::u64 unlimBit   = cfg.unlimitedSpeed ? 1ull : 0ull;
+    const ac7::u64 verboseBit = cfg.verboseLogging ? 1ull : 0ull;
+    const ac7::u64 genBits    = static_cast<ac7::u64>(gen & kConfigGenMask);
+    return static_cast<ac7::u64>(speedBits)
+        | (modeBits << 32)
+        | (unlimBit << 36)
+        | (verboseBit << 37)
+        | (genBits << 38);
+}
+
+inline void UnpackConfigSnapshot(ac7::u64 packed, Config& outCfg, ac7::u32& outGen) {
+    const ac7::u32 speedBits = static_cast<ac7::u32>(packed & 0xFFFFFFFFull);
+    float speedKmh = 0.0f;
+    std::memcpy(&speedKmh, &speedBits, sizeof(speedKmh));
+    const ac7::u8 rawMode = static_cast<ac7::u8>((packed >> 32) & 0x0Fu);
+    outCfg.mode           = (rawMode <= static_cast<ac7::u8>(PsmMode::CapCobra))
+        ? static_cast<PsmMode>(rawMode)
+        : PsmMode::Default;
+    outCfg.maxSpeedKmh    = speedKmh;
+    outCfg.unlimitedSpeed = (((packed >> 36) & 1ull) != 0ull);
+    outCfg.verboseLogging = (((packed >> 37) & 1ull) != 0ull);
+    outGen                = static_cast<ac7::u32>((packed >> 38) & kConfigGenMask);
+}
 
 inline const char* ModeToString(PsmMode m) {
     switch (m) {
@@ -283,8 +318,14 @@ inline Config ParseIniText(
             if (!ParseSpeedSpec(val, true, cfg.maxSpeedKmh, cfg.unlimitedSpeed) && outSawInvalidSpeed) {
                 *outSawInvalidSpeed = true;
             }
-        } else if (key == "verboselogging" || key == "verboselog") {
+        } else if (key == "verboselog") {
             cfg.verboseLogging = ParseBool(val, cfg.verboseLogging);
+        } else if (key == "verboselogging") {
+            cfg.hasOutdatedIni = true;
+            if (!cfg.outdatedDetail.empty()) {
+                cfg.outdatedDetail += ", ";
+            }
+            cfg.outdatedDetail += "VerboseLogging (renamed to VerboseLog)";
         }
     }
     return cfg;

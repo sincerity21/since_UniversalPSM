@@ -62,6 +62,9 @@ namespace rva {
     static constexpr u32 g_Engine = 0x03CBBC28u; // UEngine*
 }
 
+static_assert(rva::APlayerPlane_GetFlightParam + 16u <= kExpectedSizeOfImage, "GetFlightParam RVA within image");
+static_assert(rva::g_Engine + sizeof(void*) <= kExpectedSizeOfImage, "g_Engine RVA within image");
+
 // Exact 16-byte RIP-independent prologue of 0x0081A140.
 static constexpr u8 kPrologue_GetFlightParam[16] = {
     0x48, 0x89, 0x74, 0x24, 0x10, // mov qword ptr [rsp+0x10], rsi
@@ -87,16 +90,26 @@ inline bool IsValidUObject(const UObjectHeader* obj) {
         && (obj->ObjectFlags & kRF_PendingKillOrDestroy) == 0;
 }
 
-// Reads TimeDateStamp and SizeOfImage from a loaded x64 PE. Any build is accepted.
-inline bool ReadPe64ImageInfo(const u8* imageBase, u32* outStamp = nullptr, u32* outSizeOfImage = nullptr) {
-    if (!imageBase || imageBase[0] != 'M' || imageBase[1] != 'Z') {
+// Returns true when TimeDateStamp and SizeOfImage match the supported Nov 2022 Ace7Game.exe build.
+inline bool IsExpectedBuildPeInfo(u32 stamp, u32 sizeOfImage) {
+    return stamp == kExpectedTimeDateStamp && sizeOfImage == kExpectedSizeOfImage;
+}
+
+// Reads TimeDateStamp and SizeOfImage from a bounded 64-bit PE header view.
+inline bool ReadPe64ImageInfo(
+    const u8* imageBase,
+    std::size_t maxLen,
+    u32* outStamp = nullptr,
+    u32* outSizeOfImage = nullptr)
+{
+    if (!imageBase || maxLen < 0x40u || imageBase[0] != 'M' || imageBase[1] != 'Z') {
         return false;
     }
     u32 e_lfanew = 0;
     for (int i = 0; i < 4; ++i) {
         e_lfanew |= static_cast<u32>(imageBase[0x3C + i]) << (i * 8);
     }
-    if (e_lfanew < 0x40u || e_lfanew > 0x1000u) {
+    if (e_lfanew < 0x40u || e_lfanew > 0x1000u || static_cast<std::size_t>(e_lfanew) + 0x108u > maxLen) {
         return false;
     }
     const u8* nt = imageBase + e_lfanew;

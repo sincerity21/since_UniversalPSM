@@ -98,7 +98,7 @@ void TestModeAndSpeedParsing() {
         "[General]\n"
         "Mode = \"kulbit\" ; enable all\n"
         "MaxSpeed = 650kt # knots suffix\n"
-        "VerboseLogging = 0\n"
+        "VerboseLog = 0\n"
         "[Other]\n"
         "Mode = disable\n";
     upsm::Config c = upsm::ParseIniText(ini, &badMode, &badSpeed);
@@ -106,6 +106,11 @@ void TestModeAndSpeedParsing() {
     CHECK(c.mode == upsm::PsmMode::Kulbit);
     CHECK(!c.unlimitedSpeed && Near(c.maxSpeedKmh, 650.0f * 1.852f, 0.05f));
     CHECK(!c.verboseLogging);
+    CHECK(!c.hasOutdatedIni);
+
+    // Clean break: legacy VerboseLogging warns and leaves verboseLogging at default.
+    upsm::Config cLegacy = upsm::ParseIniText("[General]\nVerboseLogging = 0\n", &badMode, &badSpeed);
+    CHECK(cLegacy.verboseLogging && cLegacy.hasOutdatedIni);
 
     // Legacy MaxSpeedKmh + MaxSpeedKnots + unlimited.
     upsm::Config cKmh = upsm::ParseIniText("[General]\nMaxSpeedKmh = 1200\n", &badMode, &badSpeed);
@@ -206,6 +211,113 @@ void TestComputePsmOutput() {
     std::printf("[PASS] ComputePsmOutput\n");
 }
 
+void TestAtomicConfigSnapshot() {
+    const upsm::PsmMode modes[] = {
+        upsm::PsmMode::Default,
+        upsm::PsmMode::Disable,
+        upsm::PsmMode::Cobra,
+        upsm::PsmMode::Kulbit,
+        upsm::PsmMode::CapCobra,
+    };
+    const float speeds[] = { 0.0f, 500.0f, 1203.8f, upsm::kMaxCustomSpeedKmh };
+    const ac7::u32 gens[] = { 1u, 42u, upsm::kConfigGenMask };
+
+    for (upsm::PsmMode m : modes) {
+        for (float spd : speeds) {
+            for (int unlim = 0; unlim <= 1; ++unlim) {
+                for (int verb = 0; verb <= 1; ++verb) {
+                    for (ac7::u32 gen : gens) {
+                        upsm::Config in;
+                        in.mode = m;
+                        in.maxSpeedKmh = spd;
+                        in.unlimitedSpeed = (unlim != 0);
+                        in.verboseLogging = (verb != 0);
+
+                        const ac7::u64 packed = upsm::PackConfigSnapshot(in, gen);
+                        upsm::Config out;
+                        ac7::u32 outGen = 0u;
+                        upsm::UnpackConfigSnapshot(packed, out, outGen);
+
+                        CHECK(out.mode == in.mode);
+                        CHECK(Near(out.maxSpeedKmh, in.maxSpeedKmh, 1e-5f));
+                        CHECK(out.unlimitedSpeed == in.unlimitedSpeed);
+                        CHECK(out.verboseLogging == in.verboseLogging);
+                        CHECK(outGen == gen);
+                    }
+                }
+            }
+        }
+    }
+
+    // Out-of-range mode nibble falls back safely to PsmMode::Default.
+    const ac7::u64 badModeSnap = (0xFull << 32) | (7ull << 38);
+    upsm::Config badOut;
+    badOut.mode = upsm::PsmMode::Kulbit;
+    ac7::u32 badGen = 0u;
+    upsm::UnpackConfigSnapshot(badModeSnap, badOut, badGen);
+    CHECK(badOut.mode == upsm::PsmMode::Default);
+    CHECK(badGen == 7u);
+
+    std::printf("[PASS] AtomicConfigSnapshot\n");
+}
+
+void WriteLe16(std::vector<ac7::u8>& buf, std::size_t off, ac7::u16 v) {
+    buf[off + 0] = static_cast<ac7::u8>(v & 0xFFu);
+    buf[off + 1] = static_cast<ac7::u8>((v >> 8) & 0xFFu);
+}
+
+void WriteLe32(std::vector<ac7::u8>& buf, std::size_t off, ac7::u32 v) {
+    buf[off + 0] = static_cast<ac7::u8>(v & 0xFFu);
+    buf[off + 1] = static_cast<ac7::u8>((v >> 8) & 0xFFu);
+    buf[off + 2] = static_cast<ac7::u8>((v >> 16) & 0xFFu);
+    buf[off + 3] = static_cast<ac7::u8>((v >> 24) & 0xFFu);
+}
+
+void TestPeBuildCheck() {
+    std::vector<ac7::u8> pe(0x200u, 0u);
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    const std::size_t lfanew = 0x80u;
+    WriteLe32(pe, 0x3Cu, static_cast<ac7::u32>(lfanew));
+    pe[lfanew + 0] = 'P';
+    pe[lfanew + 1] = 'E';
+    WriteLe16(pe, lfanew + 4u, 0x8664u);
+    WriteLe32(pe, lfanew + 8u, ac7::kExpectedTimeDateStamp);
+    WriteLe16(pe, lfanew + 24u, 0x020Bu);
+    WriteLe32(pe, lfanew + 24u + 56u, ac7::kExpectedSizeOfImage);
+
+    ac7::u32 stamp = 0;
+    ac7::u32 soi = 0;
+    CHECK(ac7::ReadPe64ImageInfo(pe.data(), pe.size(), &stamp, &soi));
+    CHECK(ac7::IsExpectedBuildPeInfo(stamp, soi));
+
+    // Truncated buffer must fail cleanly.
+    CHECK(!ac7::ReadPe64ImageInfo(pe.data(), lfanew + 0x100u, &stamp, &soi));
+    CHECK(!ac7::ReadPe64ImageInfo(pe.data(), 0x20u, &stamp, &soi));
+
+    // Wrong TimeDateStamp or SizeOfImage fails build check.
+    std::vector<ac7::u8> badStamp = pe;
+    WriteLe32(badStamp, lfanew + 8u, ac7::kExpectedTimeDateStamp ^ 1u);
+    CHECK(ac7::ReadPe64ImageInfo(badStamp.data(), badStamp.size(), &stamp, &soi));
+    CHECK(!ac7::IsExpectedBuildPeInfo(stamp, soi));
+
+    std::vector<ac7::u8> badSoi = pe;
+    WriteLe32(badSoi, lfanew + 24u + 56u, ac7::kExpectedSizeOfImage - 0x1000u);
+    CHECK(ac7::ReadPe64ImageInfo(badSoi.data(), badSoi.size(), &stamp, &soi));
+    CHECK(!ac7::IsExpectedBuildPeInfo(stamp, soi));
+
+    // 32-bit machine / PE32 optional header rejected by ReadPe64ImageInfo.
+    std::vector<ac7::u8> x86 = pe;
+    WriteLe16(x86, lfanew + 4u, 0x014Cu);
+    CHECK(!ac7::ReadPe64ImageInfo(x86.data(), x86.size(), &stamp, &soi));
+
+    std::vector<ac7::u8> pe32 = pe;
+    WriteLe16(pe32, lfanew + 24u, 0x010Bu);
+    CHECK(!ac7::ReadPe64ImageInfo(pe32.data(), pe32.size(), &stamp, &soi));
+
+    std::printf("[PASS] PeBuildCheck\n");
+}
+
 void TestTrampolineWx() {
     auto* fakeTarget = static_cast<ac7::u8*>(
         ::VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
@@ -258,6 +370,8 @@ void TestReferenceImage(const char* path) {
 
     ac7::u32 stamp = 0;
     ac7::u32 soi = 0;
+    CHECK(ac7::ReadPe64ImageInfo(img.data(), img.size(), &stamp, &soi));
+    CHECK(ac7::IsExpectedBuildPeInfo(stamp, soi));
     CHECK(ac7::CheckPeIdentity(img.data(), img.size(), &stamp, &soi));
     CHECK(stamp == ac7::kExpectedTimeDateStamp);
     CHECK(soi == ac7::kExpectedSizeOfImage);
@@ -279,9 +393,11 @@ void TestReferenceImage(const char* path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    int groups = 3;
+    int groups = 5;
     TestModeAndSpeedParsing();
     TestComputePsmOutput();
+    TestAtomicConfigSnapshot();
+    TestPeBuildCheck();
     TestTrampolineWx();
     if (argc > 1 && argv[1] && argv[1][0] != '\0') {
         ++groups;
