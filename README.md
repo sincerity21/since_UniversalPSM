@@ -1,30 +1,32 @@
-# UniversalPSM (`since_UniversalPSM`)
+# UniversalPSM (`since_UniversalPSM`) — Runtime Universal PSM Manager for Ace Combat 7
 
-Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* (Steam build `2022-11-02T13:45:50Z`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
+Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* (November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
 
-**UniversalPSM** gives you a single `.ini` toggle to configure **Post-Stall Maneuver (PSM)** capability universally across **every** aircraft — base, DLC, VR, and custom add-on jets (past and future) — with **zero `.pak` edits**, **zero `PlayerPlaneConfig` DataTable mutation**, and **instant mid-flight reload**.
+**UniversalPSM v1.2.0** provides a single `.ini` file to configure **Post-Stall Maneuver (PSM)** capability universally across **every** aircraft — base, DLC, VR, and custom add-on jets (past and future) — with **zero `.pak` edits**, **zero `PlayerPlaneConfig_*` DataTable overrides**, and **instant mid-flight reload**.
 
-- **1 hook total** (`0x0081A140`), strict two-phase W^X trampoline, static CRT (`/MT`), imports **only `KERNEL32.dll`**, ABI-neutral `luaopen_UniversalPSM` (zero `UE4SS.dll` / `lua*.lib` coupling).
-- **Zero overlap** with `TrueOrdnance` (15 hooks), `UnifiedTargetMnK` (4 hooks), `AutoSpw`, `CustomSPW`, or `PlaneDisabler`.
+- **1 hook total** (`0x0081A140`), strict two-phase W^X trampoline, lock-free 64-bit atomic live-reload config snapshots, shutdown hook draining, static CRT (`/MT`), and imports **only `KERNEL32.dll`**.
+- **Zero overlap** with `TrueOrdnance`, `UnifiedTargetMnK`, `RuntimeAudioLoader`, `SkipIntro`, `VrHmcs`, or `PlaneDisabler`.
 - **Singleplayer-safe by design:** Automatically stands down to stock aircraft capabilities whenever `UWorld::NetDriver` is active (online Multiplayer sessions).
 
 ---
 
-## Modes (`UniversalPSM.ini`)
+## Features
+
+### PSM Capability Modes (`Mode`)
 
 | `Mode` | Aliases | Effect |
-| :--- | :--- | :--- |
+| --- | --- | --- |
 | **`default`** *(shipped default)* | `stock`, `off`, `0` | Pass-through — keeps every aircraft's normal PSM. *(If `MaxSpeed` is set, still overrides the entry speed limit on planes that already have PSM.)* |
 | **`disable`** | `disabled`, `none`, `no_psm`, `nopsm` | Disables PSM on **all** aircraft (`EDriftPostStallManeuverability::None`, speed `0`). Normal High-G turns remain unaffected. |
 | **`cobra`** | `1` | Grants **Cobra** (partial PSM) to **all** aircraft. |
 | **`kulbit`** | `enable`, `enabled`, `all`, `full`, `2` | Grants **Kulbit** (full PSM) to **all** aircraft. |
 | **`cap_cobra`** | `capcobra`, `cap`, `limit_cobra` | Caps **Kulbit → Cobra** while leaving non-PSM and Cobra aircraft unchanged. |
 
-### `MaxSpeed` (Entry Speed Limit — km/h, knots, or unlimited)
-In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the aircraft's entry speed threshold (stock AC7 is **`500 km/h` / `270 kt`**, down to the plane's `~100 km/h` / `54 kt` floor). Works regardless of whether your in-game HUD shows `km/h` or `kt`.
+### Entry Speed Threshold (`MaxSpeed`)
+In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the aircraft's entry speed threshold (stock AC7 is **`500 km/h` / `270 kt`**, above the `~100 km/h` / `54 kt` stall floor). Works identically regardless of whether your in-game HUD shows `km/h` or `kt`:
 
-- **`0`** *(or `default` / `stock`)* — Keeps each plane's normal limit, or uses stock **`500 km/h` (`270 kt`)** when giving `cobra`/`kulbit` to a non-PSM jet.
-- **`unlimited`** *(or `any` / `all` / `-1`)* — Trigger PSM at **any speed** (no need to slow down; sets finite cap `100,000 km/h` / `~54,000 kt`).
+- **`0`** *(or `default` / `stock`)* — Keeps each plane's normal limit, or uses stock **`500 km/h` (`270 kt`)** when granting `cobra`/`kulbit` to a non-PSM jet.
+- **`unlimited`** *(or `any` / `all` / `-1`)* — Trigger PSM at **any speed** (sets finite cap `100,000 km/h` / `~54,000 kt`).
 - **`<number>`** *(or `<number>kmh` / `km/h`)* — Custom limit in **km/h** (e.g. `500`, `1200kmh`, `3000`; clamped to `50..100,000 km/h`).
 - **`<number>kt`** *(or `kts` / `knot` / `knots`)* — Custom limit in **knots** (e.g. `270kt`, `650 kt`, `1620 knots`; `1 kt = 1.852 km/h`).
 - **`<number>mph`** — Custom limit in **mph** (e.g. `310mph`).
@@ -32,11 +34,18 @@ In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the
 
 ---
 
+## Requirements
+
+- *Ace Combat 7: Skies Unknown* (latest November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`; verified via 64-bit PE header checks and exact hook prologue matching, with zero DRM/Steam checks).
+- [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) by **kosnag, glgen & Rythus** (uploaded by **kosnagspb**)
+
+---
+
 ## Installation (UE4SS v3)
 
-Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474).
+> **Upgrading from v1.1.x or earlier:** Replace **`UniversalPSM.ini`** along with `UniversalPSM.dll` and `Scripts\main.lua` (`VerboseLogging` was renamed to `VerboseLog` in v1.2.0; older INIs log a reminder warning).
 
-1. Build from source (or extract a release archive) and copy `UniversalPSM\` into:
+1. Build from source (or extract a release archive) and copy `UniversalPSM\` into your game's UE4SS `Mods` folder:
    ```text
    <SteamLibrary>\steamapps\common\ACE COMBAT 7\ue4ss\Mods\UniversalPSM\
      enabled.txt
@@ -45,18 +54,44 @@ Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://ww
      Scripts\
        main.lua
    ```
-2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through; `[General] VerboseLog = 1` controls detailed logging — if upgrading from v1.1.x, replace `UniversalPSM.ini`).
-3. Optional UE4SS console commands (live mid-mission, takes effect on the very next flight tick):
-   - `universalpsm_reload` — reload `UniversalPSM.ini`
-   - `universalpsm_status` — write hook, mode, and last observed aircraft PSM state to `UniversalPSM.log`
+   *(Keep your existing `dwmapi.dll` untouched.)*
+2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through).
+3. Launch the game and inspect `ue4ss\Mods\UniversalPSM\UniversalPSM.log` (opened with `_SH_DENYWR` shared read access):
+   - Expect `=== UniversalPSM v1.2.0 active ===`.
+
+---
+
+## Configuration (`UniversalPSM.ini`)
+
+```ini
+[General]
+
+; --- PSM Capability Mode ---
+;   default | disable | cobra | kulbit (enable) | cap_cobra
+Mode       = default  ; PSM behavior across all player aircraft
+
+; --- Entry Speed Threshold (works identically in km/h or knots HUD) ---
+;   0 (stock / 500 km/h fallback) | unlimited | <km/h> | <kt>kt | <mph>mph
+MaxSpeed   = 0        ; Entry speed cap (aliases: MaxSpeedKmh, MaxSpeedKnots)
+
+; --- Diagnostics ---
+VerboseLog = 1        ; Write per-aircraft PSM state (in km/h and kt) to UniversalPSM.log
+```
+
+### Console Commands (UE4SS Console)
+
+| Command | Description |
+| --- | --- |
+| `universalpsm_reload` | Reload `UniversalPSM.ini` live mid-flight (takes effect on the next flight tick via an atomic 64-bit config snapshot). |
+| `universalpsm_status` | Write active hook count, mode, and last observed aircraft PSM state to `UniversalPSM.log`. |
 
 ---
 
 ## How It Works
 
-| Target | RVA | Prologue | Notes |
-| :--- | :--- | :--- | :--- |
-| `APlayerPlane::GetFlightParam` (`IPlayerPlaneParamProvider` vtable `0x027199C0 + 0x08`) | `0x0081A140` | `16` B (RIP-independent) | Calls the original function first so AC7's `FCrc::MemCrc32` check (`0x0081A187`) executes unchanged against the unmodified `FPlayerPlaneConfig` row (`0x280` bytes). For the local player plane (`subobj - 0xB40`, `IsPlayerControlled` vtable `+0x6A0`) in standalone singleplayer (`UWorld::NetDriver` @ `+0x38 == nullptr`), adjusts only the transient output `FlightParam` fields: `+0x270` (`EDriftPostStallManeuverability`) and `+0x238` (`DriftPostStallManeuverSpeedEnd` in `m/s`, converted by `1/3.6`). |
+| Target | RVA | Prologue | Role |
+| --- | --- | --- | --- |
+| `APlayerPlane::GetFlightParam` (`IPlayerPlaneParamProvider` vtable `0x027199C0 + 0x08`) | `0x0081A140` | `16` B (RIP-independent) | Calls the original function first so AC7's `FCrc::MemCrc32` check (`0x0081A187`) runs unchanged against the unmodified `FPlayerPlaneConfig` row (`0x280` bytes). For the local player plane (`subobj - 0xB40`, `IsPlayerControlled` vtable `+0x6A0`) in standalone singleplayer (`UWorld::NetDriver` @ `+0x38 == nullptr`), adjusts only the transient output `FlightParam` fields: `+0x270` (`EDriftPostStallManeuverability`) and `+0x238` (`DriftPostStallManeuverSpeedEnd` in `m/s`, converted by `1/3.6`). |
 
 - AI aircraft use separate `AIPlaneConfig` flags (`bCanManeuverKulbit`, `bCanManeuverPugachevsCobra`) and are untouched.
 - Normal High-G turn physics remain completely intact in all modes.
@@ -65,29 +100,33 @@ Requires the [UE4SS custom build for Ace Combat 7 (Nexus Mods #2474)](https://ww
 
 ## Building from Source
 
-Requires MSVC x64 `cl.exe` (VS 2015 / `v140` default path in `build.bat`) and Windows 10 SDK (`rc.exe` + headers/libs; tested with `10.0.22621.0`). Compiles with `/O2 /MT /W4 /WX` (static CRT, imports **only `KERNEL32.dll`**), embeds `src\version.rc` (`VS_VERSION_INFO`), stages `dist\UniversalPSM\`, and runs `tests\test_core.cpp`.
+Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles with `/O2 /MT /W4 /WX` (zero warnings, static CRT, imports **only `KERNEL32.dll`**), embeds `src\version.rc`, stages `dist\UniversalPSM\`, and runs the offline test suite (`tests\test_core.cpp`):
 
 ```bat
 build.bat
 ```
 
-Pass a local unpacked reference image path (or set `AC7_IMAGE_BIN`) to also verify PE GUID, timestamp, `SizeOfImage`, exact 16-byte hook prologue, and the `1/3.6` unit conversion constant at `0x02703924`:
+*(Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image — `build.bat <path>` — to also run offline PE identity, 16-byte hook prologue, and `1/3.6` unit-scale checks.)*
 
-```bat
-build.bat path\to\reference_image.bin
-```
+### Exports (`src/UniversalPSM.def`)
+- `luaopen_UniversalPSM(void*)` / `lua_UniversalPSM_Reload(void*)` / `lua_UniversalPSM_Status(void*)` — ABI-neutral Lua entry points.
+- `UniversalPSM_Init()` / `UniversalPSM_Shutdown()` / `UniversalPSM_Reload()` / `UniversalPSM_GetStatus()` — native C exports.
 
 ---
 
 ## AI Usage & Collaboration
 
-Developed collaboratively by **Fawwaz Shahrom (sincerity21 / sincerity2103)** with assistance from **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation). **v1.1.1** removed the Steam executable identity gate with **Grok 4.7 (SpaceXAI)**; **v1.2.0** standardized `UniversalPSM.ini` (`VerboseLog`), verified build compatibility via Nov 2022 PE header + prologue checks (zero DRM/Steam checks), and hardened atomic live-reload snapshots and shutdown draining. Grok does not have a GitHub user account, so that work is attributed here and via a `Co-Authored-By:` trailer.
+Developed collaboratively by **Fawwaz Shahrom (`sincerity21` / `sincerity2103`)** with **Antigravity (Google DeepMind)** (clean-room static analysis of `FPlayerPlaneConfig`, `APlayerPlane::GetFlightParam`, and AC7's flight-engine drift state machine; native C++ detour implementation; thin UE4SS Lua shim; offline tests; and documentation). **v1.1.1** temporarily removed the executable identity gate with **Grok 4.7 (SpaceXAI)**; **v1.2.0** standardized `UniversalPSM.ini` (`VerboseLog`), verified build compatibility via Nov 2022 PE header + prologue checks (zero DRM/Steam checks), and hardened atomic live-reload snapshots and shutdown draining. Grok does not have a GitHub user account, so that work is attributed here and via a `Co-Authored-By:` trailer in git history.
 
-## Credits
-- **Grok 4.7 (SpaceXAI)** — AI collaborator (v1.1.1: drop the executable identity gate and ship the release).
-- **RE-UE4SS** — Unreal Engine 4/5 Scripting System
-- **kosnag / glgen / Rythus** — UE4SS build for Ace Combat 7 (Nexus Mods #2474)
+## Credits & Acknowledgments
+- **sincerity21 / sincerity2103 (Fawwaz Shahrom)** — Author / Maintainer.
+- **Antigravity (Google DeepMind)** — AI collaborator.
+- **Grok 4.7 (SpaceXAI)** — AI collaborator (v1.1.1).
+- **kosnag, glgen & Rythus** (uploaded by **kosnagspb**) — [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) for Ace Combat 7.
+- **RE-UE4SS Contributors** — Upstream [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) scripting framework.
 
-## License
+## Disclaimer & License
 
-Released under the [MIT License](LICENSE).
+This is an unofficial, fan-made community mod containing **no game assets, executables, memory dumps, or decryption keys**. *Ace Combat 7: Skies Unknown* is a trademark of Bandai Namco Entertainment Inc. / Project Aces.
+
+Licensed under the [MIT License](LICENSE).
