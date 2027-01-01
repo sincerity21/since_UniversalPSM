@@ -1,8 +1,8 @@
 # UniversalPSM (`since_UniversalPSM`) — Runtime Universal PSM Manager for Ace Combat 7
 
-Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* (November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
+Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* supporting **any Post-Top Gun build** (May 2022 `TimeDateStamp = 0x625D5729` onward, with instant fast-path on the November 2022 Steam build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
 
-**UniversalPSM v1.2.0** provides a single `.ini` file to configure **Post-Stall Maneuver (PSM)** capability universally across **every** aircraft — base, DLC, VR, and custom add-on jets (past and future) — with **zero `.pak` edits**, **zero `PlayerPlaneConfig_*` DataTable overrides**, and **instant mid-flight reload**.
+**UniversalPSM v1.3.0** provides a single `.ini` file to configure **Post-Stall Maneuver (PSM)** capability universally across **every** aircraft — base, DLC, VR, and custom add-on jets (past and future) — with **zero `.pak` edits**, **zero `PlayerPlaneConfig_*` DataTable overrides**, and **instant mid-flight reload**.
 
 - **1 hook total** (`0x0081A140`), strict two-phase W^X trampoline, lock-free 64-bit atomic live-reload config snapshots, shutdown hook draining, static CRT (`/MT`), and imports **only `KERNEL32.dll`**.
 - **Zero overlap** with `TrueOrdnance`, `UnifiedTargetMnK`, `RuntimeAudioLoader`, `SkipIntro`, `VrHmcs`, or `PlaneDisabler`.
@@ -36,7 +36,7 @@ In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the
 
 ## Requirements
 
-- *Ace Combat 7: Skies Unknown* (latest November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`; verified via 64-bit PE header checks and exact hook prologue matching, with zero DRM/Steam checks).
+- *Ace Combat 7: Skies Unknown* (any Post-Top Gun build from May 2022 `TimeDateStamp = 0x625D5729` onward, including the latest November 2022 build `0x6362748E` / `SizeOfImage = 0x0441A000`; verified via 64-bit PE header + hook-prologue / dynamic resolver checks, with zero DRM/Steam checks).
 - [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) by **kosnag, glgen & Rythus** (uploaded by **kosnagspb**)
 
 ---
@@ -57,7 +57,7 @@ In *Ace Combat 7*, triggering a PSM requires slowing down to **at or below** the
    *(Keep your existing `dwmapi.dll` untouched.)*
 2. Edit `UniversalPSM.ini` to pick your desired `Mode` (`default` ships as a safe pass-through).
 3. Launch the game and inspect `ue4ss\Mods\UniversalPSM\UniversalPSM.log` (opened with `_SH_DENYWR` shared read access):
-   - Expect `=== UniversalPSM v1.2.0 active ===`.
+   - Expect `=== UniversalPSM v1.3.0 active ===`.
 
 ---
 
@@ -100,13 +100,13 @@ VerboseLog = 1        ; Write per-aircraft PSM state (in km/h and kt) to Univers
 
 ## Building from Source
 
-Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles with `/O2 /MT /W4 /WX` (zero warnings, static CRT, imports **only `KERNEL32.dll`**), embeds `src\version.rc`, stages `dist\UniversalPSM\`, and runs the offline test suite (`tests\test_core.cpp`):
+Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles the Post-Top Gun version-safe DLL (`/DAC7_ENABLE_PORTABLE /O2 /MT /W4 /WX`, zero warnings, static CRT, imports **only `KERNEL32.dll`**), embeds `src\version.rc`, stages `dist\UniversalPSM\`, and runs the offline test suite (`tests\test_core.cpp`):
 
 ```bat
 build.bat
 ```
 
-*(Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image — `build.bat <path>` — to also run offline PE identity, 16-byte hook prologue, and `1/3.6` unit-scale checks.)*
+Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image (`build.bat <path>`) to run offline PE identity, prologue, unit-scale, and forced portable-parity checks.
 
 ### Exports (`src/UniversalPSM.def`)
 - `luaopen_UniversalPSM(void*)` / `lua_UniversalPSM_Reload(void*)` / `lua_UniversalPSM_Status(void*)` — ABI-neutral Lua entry points.
@@ -129,4 +129,4 @@ Developed collaboratively by **Fawwaz Shahrom (`sincerity21` / `sincerity2103`)*
 
 This is an unofficial, fan-made community mod containing **no game assets, executables, memory dumps, or decryption keys**. *Ace Combat 7: Skies Unknown* is a trademark of Bandai Namco Entertainment Inc. / Project Aces.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`, [the-shop/mitnc](https://github.com/the-shop/mitnc)).

@@ -3,6 +3,10 @@
 #include "../src/ac7_offsets.h"
 #include "../src/config.h"
 #include "../src/trampoline.h"
+#ifdef AC7_ENABLE_PORTABLE
+#include "../src/psm_resolver.h"
+#include "../src/portable/trampoline_v2.h"
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -388,6 +392,21 @@ void TestReferenceImage(const char* path) {
     CHECK(std::memcmp(&exeScale, &ac7::kKmhToMs, sizeof(float)) == 0);
 
     std::printf("[PASS] ReferenceImageCheck: GUID, 0x0081A140 (16B) prologue & unit scale (1/3.6) verified.\n");
+
+#ifdef AC7_ENABLE_PORTABLE
+    ac7p::PeImageInfo pe;
+    CHECK(ac7p::ParsePeImage(img.data(), img.size(), pe));
+    CHECK(ac7p::IsNov2022Build(pe, true));
+    const upsm::ResolvedTargets res = upsm::ResolvePortableTargets(pe);
+    CHECK(res.valid);
+    CHECK(res.getFlightParamRva == ac7::rva::APlayerPlane_GetFlightParam);
+    CHECK(res.gEngineRva == ac7::rva::g_Engine);
+    CHECK(res.flightParamSpeedEndOff == ac7::kFlightParam_PsmSpeedEndMs);
+    CHECK(res.flightParamAbilityOff == ac7::kFlightParam_PsmAbility);
+    std::size_t dynSteal = 0u;
+    CHECK(ac7p::ComputeSafeStealLen(img.data() + res.getFlightParamRva, 32u, 14u, 32u, dynSteal) && dynSteal == 16u);
+    std::printf("[PASS] ForcedPortableParityCheck: 100%% match to Nov 2022 RVAs & FlightParam offsets.\n");
+#endif
 }
 
 } // namespace

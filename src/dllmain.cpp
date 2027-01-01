@@ -1,4 +1,4 @@
-// UniversalPSM v1.2.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
+// UniversalPSM v1.3.0 by sincerity2103 — Native Win64 C++ mod for Ace Combat 7: Skies Unknown.
 //
 // Configurable, universal runtime Post-Stall Maneuver (PSM) override covering all base, DLC,
 // VR, and add-on aircraft without editing .pak / PlayerPlaneConfig DataTables.
@@ -30,11 +30,16 @@
 
 #include "ac7_offsets.h"
 #include "config.h"
+#ifdef AC7_ENABLE_PORTABLE
+#include "psm_resolver.h"
+#include "portable/trampoline_v2.h"
+#else
 #include "trampoline.h"
+#endif
 
 namespace {
 
-constexpr const char* kVersion = "1.2.0";
+constexpr const char* kVersion = "1.3.0";
 constexpr const char* kAuthor  = "sincerity2103";
 
 using FnGetFlightParam     = ac7::u8(__fastcall*)(void* paramSubobj, void* outFlightParam);
@@ -60,8 +65,18 @@ struct State {
     // Single 64-bit atomic snapshot for tear-free per-tick reads inside Hook_GetFlightParam.
     std::atomic<ac7::u64> atomicSnapshot{ 0ull };
 
+#ifdef AC7_ENABLE_PORTABLE
+    ac7p::NearTrampolinePool pool;
+    ac7p::PortableDetour     detGetFlightParam;
+    ac7::u32                 resolvedGetFlightParamRva = ac7::rva::APlayerPlane_GetFlightParam;
+    ac7::u32                 resolvedGEngineRva        = ac7::rva::g_Engine;
+    std::size_t              resolvedSpeedEndOff       = ac7::kFlightParam_PsmSpeedEndMs;
+    std::size_t              resolvedAbilityOff        = ac7::kFlightParam_PsmAbility;
+    bool                     usingPortableFallback     = false;
+#else
     hook::TrampolinePool pool;
     hook::Detour         detGetFlightParam;
+#endif
     std::atomic<ac7::i32> inFlight{ 0 };
 
     // One-shot transition tracker (written under cs, gated by atomic hasObserved).
@@ -109,9 +124,15 @@ void PublishAtomicConfigLocked() {
 }
 
 bool ReadLoadedPe64Info(const ac7::u8* base, ac7::u32* outStamp, ac7::u32* outSizeOfImage) {
+#ifdef AC7_ENABLE_PORTABLE
+    if (!base || !ac7p::IsCommittedReadable(base, 0x40u)) {
+        return false;
+    }
+#else
     if (!base || !hook::IsCommittedReadable(base, 0x40u)) {
         return false;
     }
+#endif
     ac7::u32 e_lfanew = 0;
     for (int i = 0; i < 4; ++i) {
         e_lfanew |= static_cast<ac7::u32>(base[0x3C + i]) << (i * 8);
@@ -120,9 +141,15 @@ bool ReadLoadedPe64Info(const ac7::u8* base, ac7::u32* outStamp, ac7::u32* outSi
         return false;
     }
     const std::size_t headerEnd = static_cast<std::size_t>(e_lfanew) + 0x108u;
+#ifdef AC7_ENABLE_PORTABLE
+    if (!ac7p::IsCommittedReadable(base + e_lfanew, 0x108u)) {
+        return false;
+    }
+#else
     if (!hook::IsCommittedReadable(base + e_lfanew, 0x108u)) {
         return false;
     }
+#endif
     return ac7::ReadPe64ImageInfo(base, headerEnd, outStamp, outSizeOfImage);
 }
 
@@ -231,7 +258,11 @@ bool IsOnlineMultiplayerWorld(const ac7::u8* gameBase) {
     if (!gameBase) {
         return false;
     }
+#ifdef AC7_ENABLE_PORTABLE
+    const auto* engine = *reinterpret_cast<const ac7::u8* const*>(gameBase + g_State.resolvedGEngineRva);
+#else
     const auto* engine = *reinterpret_cast<const ac7::u8* const*>(gameBase + ac7::rva::g_Engine);
+#endif
     if (!engine) {
         return false;
     }
@@ -283,8 +314,13 @@ ac7::u8 __fastcall Hook_GetFlightParam(void* paramSubobj, void* outFlightParam) 
     }
 
     auto* out = static_cast<ac7::u8*>(outFlightParam);
+#ifdef AC7_ENABLE_PORTABLE
+    auto* pAbility = reinterpret_cast<ac7::u32*>(out + g_State.resolvedAbilityOff);
+    auto* pSpeedMs = reinterpret_cast<ac7::f32*>(out + g_State.resolvedSpeedEndOff);
+#else
     auto* pAbility = reinterpret_cast<ac7::u32*>(out + ac7::kFlightParam_PsmAbility);
     auto* pSpeedMs = reinterpret_cast<ac7::f32*>(out + ac7::kFlightParam_PsmSpeedEndMs);
+#endif
 
     const ac7::u32 origAbility = *pAbility;
     const float    origSpeedMs = *pSpeedMs;
@@ -366,7 +402,11 @@ int __stdcall UniversalPSM_Init() {
 
     InitPaths(g_State.selfModule);
     OpenLog();
+#ifdef AC7_ENABLE_PORTABLE
+    LogInfo("=== UniversalPSM v%s (Portable) by %s initializing ===", kVersion, kAuthor);
+#else
     LogInfo("=== UniversalPSM v%s by %s initializing ===", kVersion, kAuthor);
+#endif
 
     bool invalidMode = false;
     bool invalidSpeed = false;
@@ -395,6 +435,64 @@ int __stdcall UniversalPSM_Init() {
         return 0;
     }
     LogInfo("Host executable @ %p (TimeDateStamp=0x%08X SizeOfImage=0x%08X).", base, stamp, imgSize);
+#ifdef AC7_ENABLE_PORTABLE
+    const bool isFastPath = ac7::IsExpectedBuildPeInfo(stamp, imgSize);
+    if (isFastPath) {
+        g_State.usingPortableFallback     = false;
+        g_State.resolvedGetFlightParamRva = ac7::rva::APlayerPlane_GetFlightParam;
+        g_State.resolvedGEngineRva        = ac7::rva::g_Engine;
+        g_State.resolvedSpeedEndOff       = ac7::kFlightParam_PsmSpeedEndMs;
+        g_State.resolvedAbilityOff        = ac7::kFlightParam_PsmAbility;
+        LogInfo("Matched Nov 2022 Ace7Game.exe fast-path.");
+    } else {
+        ac7p::PeImageInfo pe;
+        if (!ac7p::ParsePeImage(base, 0, pe)) {
+            LogInfo("ERROR: Host executable PE layout could not be parsed; 0 hooks installed.");
+            return 0;
+        }
+        const upsm::ResolvedTargets res = upsm::ResolvePortableTargets(pe);
+        if (!res.valid) {
+            LogInfo("ERROR: Portable resolver refused host executable (%s); 0 hooks installed.",
+                res.failReason ? res.failReason : "unknown");
+            return 0;
+        }
+        g_State.usingPortableFallback     = true;
+        g_State.resolvedGetFlightParamRva = res.getFlightParamRva;
+        g_State.resolvedGEngineRva        = res.gEngineRva;
+        g_State.resolvedSpeedEndOff       = res.flightParamSpeedEndOff;
+        g_State.resolvedAbilityOff        = res.flightParamAbilityOff;
+        LogInfo("Portable resolver matched Ace7Game.exe: GetFlightParam=0x%08X GEngine=0x%08X SpeedEnd=+0x%X Ability=+0x%X.",
+            g_State.resolvedGetFlightParamRva,
+            g_State.resolvedGEngineRva,
+            static_cast<unsigned>(g_State.resolvedSpeedEndOff),
+            static_cast<unsigned>(g_State.resolvedAbilityOff));
+    }
+    g_State.gameBase = base;
+
+    if (!g_State.pool.InitNear(base, 2)) {
+        LogInfo("ERROR: VirtualAlloc failed for near trampoline pool.");
+        return 0;
+    }
+
+    // Strict two-phase W^X: Prepare (RW) -> LockReadExec (RX) -> Commit target patch.
+    const bool prepared = isFastPath
+        ? g_State.detGetFlightParam.PrepareVerified(
+            g_State.pool,
+            base + g_State.resolvedGetFlightParamRva,
+            reinterpret_cast<void*>(&Hook_GetFlightParam),
+            ac7::kPrologue_GetFlightParam,
+            sizeof(ac7::kPrologue_GetFlightParam))
+        : g_State.detGetFlightParam.PrepareDynamic(
+            g_State.pool,
+            base + g_State.resolvedGetFlightParamRva,
+            reinterpret_cast<void*>(&Hook_GetFlightParam));
+    if (!prepared) {
+        LogInfo("ERROR: Detour prepare failed at APlayerPlane_GetFlightParam (0x%08X); aborting.",
+            g_State.resolvedGetFlightParamRva);
+        g_State.pool.Destroy();
+        return 0;
+    }
+#else
     if (!ac7::IsExpectedBuildPeInfo(stamp, imgSize)) {
         LogInfo("ERROR: Host executable does not match supported Nov 2022 Ace7Game.exe build (expected TimeDateStamp=0x%08X SizeOfImage=0x%08X); 0 hooks installed.",
             ac7::kExpectedTimeDateStamp, ac7::kExpectedSizeOfImage);
@@ -420,6 +518,7 @@ int __stdcall UniversalPSM_Init() {
         g_State.pool.Destroy();
         return 0;
     }
+#endif
 
     if (!g_State.pool.LockReadExec()) {
         LogInfo("ERROR: VirtualProtect(PAGE_EXECUTE_READ) failed on trampoline pool; aborting.");
@@ -429,8 +528,13 @@ int __stdcall UniversalPSM_Init() {
     }
 
     if (!g_State.detGetFlightParam.Commit()) {
+#ifdef AC7_ENABLE_PORTABLE
+        LogInfo("ERROR: Failed patching APlayerPlane_GetFlightParam (0x%08X); aborting.",
+            g_State.resolvedGetFlightParamRva);
+#else
         LogInfo("ERROR: Failed patching APlayerPlane_GetFlightParam (0x%08X); aborting.",
             ac7::rva::APlayerPlane_GetFlightParam);
+#endif
         g_State.detGetFlightParam.DiscardPrepared();
         g_State.pool.Destroy();
         return 0;
@@ -438,7 +542,14 @@ int __stdcall UniversalPSM_Init() {
 
     g_State.hooksCount = 1;
     g_State.active = true;
+#ifdef AC7_ENABLE_PORTABLE
+    LogInfo("Installed 1 hook: APlayerPlane_GetFlightParam (0x%08X, mode=%s, stolen=%zu B).",
+        g_State.resolvedGetFlightParamRva,
+        g_State.usingPortableFallback ? "portable" : "fast-path",
+        g_State.detGetFlightParam.StolenLen());
+#else
     LogInfo("Installed 1 hook: APlayerPlane_GetFlightParam (0x%08X).", ac7::rva::APlayerPlane_GetFlightParam);
+#endif
     LogInfo("=== UniversalPSM v%s active (mode=%s) ===", kVersion, upsm::ModeToString(g_State.cfg.mode));
     return 1;
 }
